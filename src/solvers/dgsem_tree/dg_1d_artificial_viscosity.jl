@@ -18,8 +18,20 @@
         # calculate surface integral
         surface_integral_entropy_potential = zero(real(dg))
         # x direction
-        u_left = get_node_vars(u, equations, dg, 1, element)
-        u_right = get_node_vars(u, equations, dg, nnodes(dg), element)
+        if dg isa DGSEM{<:GaussLegendreBasis}
+            # Same entropy-variable interpolant as Gauss `prolong2interfaces!`.
+            # Volume nodes are not on the face, so ψ(u) at i = 1 or N does not
+            # match the SAT trace `entropy2cons(Iv)`.
+            u_left = entropy2cons(interpolate_gauss_entropy_face_vars(u, equations, dg,
+                                                                      element, 1),
+                                  equations)
+            u_right = entropy2cons(interpolate_gauss_entropy_face_vars(u, equations, dg,
+                                                                       element, 2),
+                                   equations)
+        else
+            u_left = get_node_vars(u, equations, dg, 1, element)
+            u_right = get_node_vars(u, equations, dg, nnodes(dg), element)
+        end
         surface_integral_entropy_potential = (entropy_potential(u_right,
                                                 SVector(1.0f0),
                                                                 equations) +
@@ -59,6 +71,12 @@
             # flip the sign to account for the fact that viscous terms are negated by convention in Trixi.jl.
             ecav_coefficient = regularized_ratio(min(0, entropy_residual[element]),
                                                  element_viscous_dissipation)
+            # Entropy-conservative variant (no `min(0, ⋅)`): the coefficient may be negative
+            # (anti-dissipation), so the AV term cancels the element entropy residual exactly.
+            # With `flux_ranocha` + `VolumeIntegralWeakForm` this gives dS/dt at round-off
+            # (Gauss and LGL, N = 1-4) for a smooth density wave. Not for shock capturing.
+            # ecav_coefficient = regularized_ratio(entropy_residual[element],
+            #                                      element_viscous_dissipation)
             #ecav_coefficient = 0.0
             cache.artificial_viscosity.coefficients[element] = -ecav_coefficient # save output
             for i in eachnode(dg)

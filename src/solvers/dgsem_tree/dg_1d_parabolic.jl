@@ -115,7 +115,7 @@ function calc_divergence!(du, flux_parabolic, u, mesh::TreeMesh{1}, equations_pa
     # Prolong solution to boundaries.
     # This reuses `prolong2boundaries!` for the purely hyperbolic case.
     @trixi_timeit timer() "prolong2boundaries" begin
-        prolong2boundaries!(backend, cache, flux_parabolic, mesh, equations_parabolic,
+        prolong2boundaries!(nothing, cache, flux_parabolic, mesh, equations_parabolic,
                             dg)
     end
 

@@ -390,7 +390,7 @@ export ControllerThreeLevel, ControllerThreeLevelCombined,
        IndicatorLöhner, IndicatorLoehner, IndicatorMax, IndicatorNodalFunction
 
 export PositivityPreservingLimiterZhangShu, PositivityPreservingLimiterLiuZhang,
-       EntropyBoundedLimiter
+       EntropyBoundedLimiter, RatioLimiter, FacePositivityLimiter
 
 export trixi_include, examples_dir, get_examples, default_example,
        default_example_unstructured, ode_default_options
