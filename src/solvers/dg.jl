@@ -123,8 +123,19 @@ R    =  W_LGL^{-1} I_{L→G}^T W_G
 
 Pair with [`SurfaceIntegralWeakFormGauss`](@ref) and
 [`MortarEntropy`](@ref)`(; nodes = :gauss, reverse_quadrature = :gauss)`.
+
+With `entropy_projection = true`, the Gauss states are reconstructed from the
+entropy variables, `u_G = u(I_{L→G} v(u_L))`, instead of `u_G = I_{L→G} u_L`.
+Then `Σ_ij ω_i ω_j v_ij ⋅ du_ij = -Q_G[∇⋅ψ(v_h)]`, so the ECAV entropy residual
+is the Gauss quadrature error of the divergence theorem for the entropy potential.
 """
-struct VolumeIntegralWeakFormGauss <: AbstractVolumeIntegral end
+struct VolumeIntegralWeakFormGauss{EntropyProjection} <: AbstractVolumeIntegral end
+
+function VolumeIntegralWeakFormGauss(; entropy_projection::Bool = false)
+    return VolumeIntegralWeakFormGauss{entropy_projection}()
+end
+
+@inline uses_entropy_projection(::VolumeIntegralWeakFormGauss{EP}) where {EP} = EP
 
 """
     VolumeIntegralFluxDifferencing(volume_flux)
@@ -869,11 +880,24 @@ which is the nodal lift `du_face -= inverse_weights[endpoint] * Q f*`.
 - Gauss `f*` (MortarEntropy `nodes = :gauss`): `Q = I_{L→G}^T W_G` (lift), then
   `du_face -= (ω_end ω_l)^{-1} (Q f*_G)`. `I_{L→G}` evaluates LGL Lagrange at Gauss nodes.
 """
-struct SurfaceIntegralWeakFormGauss{SurfaceFlux} <: AbstractSurfaceIntegral
+struct SurfaceIntegralWeakFormGauss{SurfaceFlux, EntropyProjection} <:
+       AbstractSurfaceIntegral
     surface_flux::SurfaceFlux
 end
 
+# `entropy_projection = true`: conforming interface/boundary traces at the Gauss face
+# nodes are `u(I_{L→G} v(u_face))` (as in the Gauss `MortarEntropy`) instead of
+# `I_{L→G} u_face`. Parabolic traces are unaffected.
+function SurfaceIntegralWeakFormGauss(surface_flux; entropy_projection::Bool = false)
+    return SurfaceIntegralWeakFormGauss{typeof(surface_flux), entropy_projection}(surface_flux)
+end
+
 SurfaceIntegralWeakFormGauss() = SurfaceIntegralWeakFormGauss(flux_central)
+
+@inline function uses_entropy_projection(::SurfaceIntegralWeakFormGauss{<:Any, EP}) where {EP}
+    return EP
+end
+@inline uses_entropy_projection(::Any) = false
 
 function Base.show(io::IO, ::MIME"text/plain", integral::SurfaceIntegralWeakFormGauss)
     @nospecialize integral # reduce precompilation time
@@ -882,7 +906,8 @@ function Base.show(io::IO, ::MIME"text/plain", integral::SurfaceIntegralWeakForm
         show(io, integral)
     else
         setup = [
-            "surface flux" => integral.surface_flux
+            "surface flux" => integral.surface_flux,
+            "entropy projection" => uses_entropy_projection(integral)
         ]
         summary_box(io, "SurfaceIntegralWeakFormGauss", setup)
     end

@@ -53,6 +53,66 @@ function create_cache(mesh::Union{TreeMesh{1}, StructuredMesh{1}}, equations,
     return (; fstar1_L_threaded, fstar1_R_threaded)
 end
 
+# LGL storage with a Gauss-quadrature weak-form volume integral. In 1D the faces are
+# points (LGL end nodes), so the LGL surface integral is already the Gauss SAT and
+# only the volume term changes:
+#   du += Qhat f(u_G),   u_G = I u_L  or (entropy projection) u(I v(u_L))
+function create_cache(mesh::TreeMesh{1}, equations,
+                      volume_integral::VolumeIntegralWeakFormGauss, dg::DG,
+                      cache_containers, uEltype)
+    dg.basis isa LobattoLegendreBasis ||
+        throw(ArgumentError("`VolumeIntegralWeakFormGauss` requires a `LobattoLegendreBasis`"))
+    n = nnodes(dg)
+    nvars = nvariables(equations)
+    I_lg, Qhat, R = gauss_volume_quadrature_operators(dg.basis)
+    A2d = Array{uEltype, 2}
+    gauss_volume_u_threaded = [A2d(undef, nvars, n) for _ in 1:Threads.maxthreadid()]
+    gauss_volume_f_threaded = [A2d(undef, nvars, n) for _ in 1:Threads.maxthreadid()]
+    gauss_volume_entropy_projection = Val(uses_entropy_projection(volume_integral))
+    return (; gauss_volume_interp = I_lg, gauss_volume_Qhat = Qhat,
+            gauss_volume_R = R, gauss_volume_u_threaded, gauss_volume_f_threaded,
+            gauss_volume_entropy_projection)
+end
+
+@inline function interpolate_gauss_volume_states_1d!(u_gauss, buffer, u, element,
+                                                     equations, dg, I_lg, ::Val{EP}) where {EP}
+    for i in eachnode(dg)
+        u_node = get_node_vars(u, equations, dg, i, element)
+        set_node_vars!(buffer, EP ? cons2entropy(u_node, equations) : u_node,
+                       equations, dg, i)
+    end
+    for q in eachnode(dg)
+        acc = I_lg[q, 1] * get_node_vars(buffer, equations, dg, 1)
+        for i in 2:nnodes(dg)
+            acc = acc + I_lg[q, i] * get_node_vars(buffer, equations, dg, i)
+        end
+        set_node_vars!(u_gauss, EP ? entropy2cons(acc, equations) : acc, equations, dg, q)
+    end
+    return nothing
+end
+
+Base.@propagate_inbounds function weak_form_gauss_kernel!(du, u, element,
+                                                          ::Type{<:TreeMesh{1}},
+                                                          have_nonconservative_terms::False,
+                                                          equations, dg::DGSEM, cache,
+                                                          alpha = true)
+    @unpack gauss_volume_interp, gauss_volume_Qhat = cache
+    tid = Threads.threadid()
+    u_gauss = cache.gauss_volume_u_threaded[tid]
+    buffer = cache.gauss_volume_f_threaded[tid]
+    interpolate_gauss_volume_states_1d!(u_gauss, buffer, u, element, equations, dg,
+                                        gauss_volume_interp,
+                                        cache.gauss_volume_entropy_projection)
+    for q in eachnode(dg)
+        flux_q = flux(get_node_vars(u_gauss, equations, dg, q), 1, equations)
+        for i in eachnode(dg)
+            multiply_add_to_node_vars!(du, alpha * gauss_volume_Qhat[i, q], flux_q,
+                                       equations, dg, i, element)
+        end
+    end
+    return nothing
+end
+
 # TODO: Taal discuss/refactor timer, allowing users to pass a custom timer?
 
 # This function is valid for all conforming mesh types (except for `StructuredMesh`), i.e.,

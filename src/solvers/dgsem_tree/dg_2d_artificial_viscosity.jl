@@ -77,6 +77,12 @@
         use_gauss_face = mortar_uses_gauss_nodes(dg)
         face_weights = dg.basis.weights
         I_lg = use_gauss_face ? dg.mortar.lobatto2gauss : nothing
+        # With the Gauss SAT (`SurfaceIntegralWeakFormGauss`), f* lives at the Gauss
+        # face nodes and is lifted with Gauss weights, so ψ·n uses the same rule.
+        gauss_sat = dg.surface_integral isa SurfaceIntegralWeakFormGauss
+        gauss_face_weights = gauss_sat ? mortar_quadrature_weights(dg.mortar, dg) :
+                             face_weights
+        entropy_face = uses_entropy_projection(dg.surface_integral)
         for direction in (1, 2, 3, 4)
             is_hanging_face(hanging_faces, element, direction) && continue
             normal = if direction == 1
@@ -105,6 +111,25 @@
                                                          entropy_potential(u_face, normal,
                                                                            equations)
                 end
+            elseif use_gauss_face && entropy_face
+                # Same trace as the entropy-projected Gauss SAT: u(I v(u_face)).
+                for k in eachnode(dg)
+                    w_node = cons2entropy(get_face_node_vars(u, equations, dg, element,
+                                                             direction, 1), equations)
+                    w_gauss = I_lg[k, 1] * w_node
+                    for l in 2:nnodes(dg)
+                        w_node = cons2entropy(get_face_node_vars(u, equations, dg,
+                                                                 element, direction, l),
+                                              equations)
+                        w_gauss = w_gauss + I_lg[k, l] * w_node
+                    end
+                    u_gauss = entropy2cons(w_gauss, equations)
+                    surface_integral_entropy_potential = surface_integral_entropy_potential +
+                                                         gauss_face_weights[k] *
+                                                         entropy_potential(u_gauss,
+                                                                            normal,
+                                                                            equations)
+                end
             elseif use_gauss_face
                 for k in eachnode(dg)
                     u_node = get_face_node_vars(u, equations, dg, element, direction, 1)
@@ -115,7 +140,7 @@
                         u_gauss = u_gauss + I_lg[k, l] * u_node
                     end
                     surface_integral_entropy_potential = surface_integral_entropy_potential +
-                                                         face_weights[k] *
+                                                         gauss_face_weights[k] *
                                                          entropy_potential(u_gauss,
                                                                             normal,
                                                                             equations)
@@ -249,6 +274,8 @@
         return nothing
     end
 
+    const ECAV_SIGNED_2D = Ref(true)
+
     function calc_ecav_coefficients!(flux_parabolic, gradients, entropy_residual,
                                      equations, mesh::TreeMesh{2}, dg, cache)
         element_v = 0.0;
@@ -279,10 +306,18 @@
             # Scale viscous flux by ecav coefficient.
             # Note: we usually use "-min(0, entropy_residual)" to define the ECAV coefficient, but we
             # flip the sign to account for the fact that viscous terms are negated by convention in Trixi.jl.
-            ecav_coefficient = regularized_ratio(min(0, entropy_residual[element]),
-                                                 element_viscous_dissipation)
-             ecav_coefficient = entropy_residual[element] /
-                                                   element_viscous_dissipation
+            # `ECAV_SIGNED_2D[] = true` (previous default here): signed coefficient
+            # that cancels the element entropy residual exactly (may be
+            # anti-dissipative). `false`: standard ECAV with `min(0, ⋅)`.
+            # Both are regularized so that `r_K = D_K = 0` (constant states) gives 0
+            # instead of `0/0`.
+            ecav_coefficient = if ECAV_SIGNED_2D[]
+                regularized_ratio(entropy_residual[element],
+                                  element_viscous_dissipation)
+            else
+                regularized_ratio(min(0, entropy_residual[element]),
+                                  element_viscous_dissipation)
+            end
             #ecav_coefficient = 0.0
             cache.artificial_viscosity.coefficients[element] = -ecav_coefficient # save output
             for j in eachnode(dg), i in eachnode(dg)

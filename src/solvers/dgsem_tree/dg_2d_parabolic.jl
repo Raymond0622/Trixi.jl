@@ -1290,6 +1290,62 @@ function calc_volume_integral_gradient!(gradients, u_transformed,
     return nothing
 end
 
+# LGL storage with Gauss-quadrature weak forms (`VolumeIntegralWeakFormGauss` and the
+# Gauss SAT `SurfaceIntegralWeakFormGauss`). The parabolic volume terms use the same
+# Gauss quadrature as the face lifts, so gradient and divergence are built with the
+# exact mass `I^T W_G I` in every direction (as the face lift is). This keeps the
+# summation-by-parts pairing between them, so that
+#   Σ ω_i ω_j v_ij ⋅ du_AV,ij = -Σ ω_i ω_j g_ij ⋅ σ_ij  (+ interface terms that cancel)
+# which the ECAV coefficient relies on. With LGL `derivative_hat` (lumped mass in
+# the transverse direction) the pairing is broken by `σ^T (I^T W_G I - W_LGL) v`.
+const DGSEMLGLGaussQuadrature = DGSEM{<:LobattoLegendreBasis, <:Any,
+                                      <:SurfaceIntegralWeakFormGauss,
+                                      <:VolumeIntegralWeakFormGauss}
+
+# out[:, :, :, element] += (A ⊗ B) (I ⊗ I) in[:, :, :, element]
+@inline function add_gauss_weak_form!(out, A, B, in, element, dg, cache)
+    tid = Threads.threadid()
+    in_gauss = cache.gauss_volume_u_threaded[tid]
+    tmp = cache.gauss_volume_tmp_threaded[tid]
+    contrib = cache.gauss_volume_out_threaded[tid]
+    multiply_dimensionwise!(in_gauss, cache.gauss_volume_interp,
+                            view(in, :, :, :, element), tmp)
+    multiply_dimensionwise!(contrib, A, B, in_gauss, tmp)
+    for j in eachnode(dg), i in eachnode(dg), v in axes(out, 1)
+        out[v, i, j, element] += contrib[v, i, j]
+    end
+    return nothing
+end
+
+function calc_volume_integral_gradient!(gradients, u_transformed,
+                                        mesh::TreeMesh{2},
+                                        equations_parabolic::AbstractEquationsParabolic,
+                                        dg::DGSEMLGLGaussQuadrature, cache)
+    @unpack gauss_volume_Qhat, gauss_volume_R = cache
+    gradients_x, gradients_y = gradients
+    @threaded for element in eachelement(dg, cache)
+        add_gauss_weak_form!(gradients_x, gauss_volume_Qhat, gauss_volume_R,
+                             u_transformed, element, dg, cache)
+        add_gauss_weak_form!(gradients_y, gauss_volume_R, gauss_volume_Qhat,
+                             u_transformed, element, dg, cache)
+    end
+    return nothing
+end
+
+function calc_volume_integral!(du, flux_parabolic, mesh::TreeMesh{2},
+                               equations_parabolic::AbstractEquationsParabolic,
+                               dg::DGSEMLGLGaussQuadrature, cache)
+    @unpack gauss_volume_Qhat, gauss_volume_R = cache
+    flux_parabolic_x, flux_parabolic_y = flux_parabolic
+    @threaded for element in eachelement(dg, cache)
+        add_gauss_weak_form!(du, gauss_volume_Qhat, gauss_volume_R, flux_parabolic_x,
+                             element, dg, cache)
+        add_gauss_weak_form!(du, gauss_volume_R, gauss_volume_Qhat, flux_parabolic_y,
+                             element, dg, cache)
+    end
+    return nothing
+end
+
 function calc_interface_flux_gradient!(surface_flux_values,
                                        mesh::TreeMesh{2},
                                        equations_parabolic,

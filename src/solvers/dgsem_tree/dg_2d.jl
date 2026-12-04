@@ -70,8 +70,8 @@ function create_f_threaded(mesh::AbstractMesh{2}, equations,
 end
 
 function create_cache(mesh::TreeMesh{2}, equations,
-                      ::VolumeIntegralWeakFormGauss, dg::DG, cache_containers,
-                      uEltype)
+                      volume_integral::VolumeIntegralWeakFormGauss, dg::DG,
+                      cache_containers, uEltype)
     n = nnodes(dg)
     nvars = nvariables(equations)
     I_lg, Qhat, R = gauss_volume_quadrature_operators(dg.basis)
@@ -84,9 +84,11 @@ function create_cache(mesh::TreeMesh{2}, equations,
                                  for _ in 1:Threads.maxthreadid()]
     gauss_volume_out_threaded = [A3d(undef, nvars, n, n)
                                  for _ in 1:Threads.maxthreadid()]
+    gauss_volume_entropy_projection = Val(uses_entropy_projection(volume_integral))
     return (; gauss_volume_interp = I_lg, gauss_volume_Qhat = Qhat,
             gauss_volume_R = R, gauss_volume_u_threaded, gauss_volume_f_threaded,
-            gauss_volume_tmp_threaded, gauss_volume_out_threaded)
+            gauss_volume_tmp_threaded, gauss_volume_out_threaded,
+            gauss_volume_entropy_projection)
 end
 
 function create_cache(mesh::TreeMesh{2}, equations,
@@ -247,6 +249,30 @@ Base.@propagate_inbounds function weak_form_kernel!(du, u,
     return nothing
 end
 
+# Gauss volume states of `VolumeIntegralWeakFormGauss`:
+#   Val(false): u_G = (I ⊗ I) u_L
+#   Val(true):  u_G = u((I ⊗ I) v(u_L))   (entropy projection)
+# `buffer` is overwritten (it holds v(u_L) for the entropy projection).
+@inline function interpolate_gauss_volume_states!(u_gauss, buffer, tmp, u, element,
+                                                  equations, dg, I_lg, ::Val{false})
+    multiply_dimensionwise!(u_gauss, I_lg, view(u, :, :, :, element), tmp)
+    return nothing
+end
+
+@inline function interpolate_gauss_volume_states!(u_gauss, buffer, tmp, u, element,
+                                                  equations, dg, I_lg, ::Val{true})
+    for j in eachnode(dg), i in eachnode(dg)
+        w_node = cons2entropy(get_node_vars(u, equations, dg, i, j, element), equations)
+        set_node_vars!(buffer, w_node, equations, dg, i, j)
+    end
+    multiply_dimensionwise!(u_gauss, I_lg, buffer, tmp)
+    for j in eachnode(dg), i in eachnode(dg)
+        u_node = entropy2cons(get_node_vars(u_gauss, equations, dg, i, j), equations)
+        set_node_vars!(u_gauss, u_node, equations, dg, i, j)
+    end
+    return nothing
+end
+
 # Gauss quadrature of the LGL interpolant: interpolate `u` to Gauss, evaluate
 # fluxes there, lift with `Qhat ⊗ R` and `R ⊗ Qhat` onto LGL `du`.
 Base.@propagate_inbounds function weak_form_gauss_kernel!(du, u,
@@ -263,8 +289,9 @@ Base.@propagate_inbounds function weak_form_gauss_kernel!(du, u,
     tmp = cache.gauss_volume_tmp_threaded[tid]
     contrib = cache.gauss_volume_out_threaded[tid]
 
-    multiply_dimensionwise!(u_gauss, gauss_volume_interp, view(u, :, :, :, element),
-                            tmp)
+    interpolate_gauss_volume_states!(u_gauss, f_gauss, tmp, u, element, equations, dg,
+                                     gauss_volume_interp,
+                                     cache.gauss_volume_entropy_projection)
 
     for j in eachnode(dg), i in eachnode(dg)
         u_node = get_node_vars(u_gauss, equations, dg, i, j)
@@ -635,10 +662,11 @@ end
 
 function prolong2interfaces!(backend::Nothing, cache, u, mesh::TreeMesh{2}, equations,
                              dg::DGSEM{<:LobattoLegendreBasis},
-                             ::SurfaceIntegralWeakFormGauss)
+                             surface_integral::SurfaceIntegralWeakFormGauss)
     prolong2interfaces!(backend, cache, u, mesh, equations, dg, Val(:lgl_copy))
     if mortar_uses_gauss_nodes(dg)
-        interpolate_lgl_to_gauss_face_storage!(cache.interfaces.u, dg, cache)
+        interpolate_lgl_to_gauss_face_traces!(cache.interfaces.u, equations, dg, cache,
+                                              surface_integral)
     end
     return nothing
 end
@@ -943,10 +971,11 @@ end
 function prolong2boundaries!(backend::Nothing, cache, u,
                              mesh::TreeMesh{2}, equations,
                              dg::DGSEM{<:LobattoLegendreBasis},
-                             ::SurfaceIntegralWeakFormGauss)
+                             surface_integral::SurfaceIntegralWeakFormGauss)
     prolong2boundaries!(backend, cache, u, mesh, equations, dg, Val(:lgl_copy))
     if mortar_uses_gauss_nodes(dg)
-        interpolate_lgl_to_gauss_face_storage!(cache.boundaries.u, dg, cache)
+        interpolate_lgl_to_gauss_face_traces!(cache.boundaries.u, equations, dg, cache,
+                                              surface_integral)
     end
     return nothing
 end
@@ -2072,6 +2101,53 @@ function gauss_sat_face_matrix(dg)
     else
         return gauss_lgl_face_mass(dg.basis)
     end
+end
+
+# Hyperbolic conforming traces for `SurfaceIntegralWeakFormGauss`: linear
+# interpolation of the stored conserved traces, or (entropy projection)
+# `u(I_{L→G} v(u_face))`.
+function interpolate_lgl_to_gauss_face_traces!(u_storage, equations, dg, cache,
+                                               surface_integral)
+    # The parabolic gradient path reuses the hyperbolic `prolong2interfaces!` /
+    # `prolong2boundaries!` with already-transformed (gradient) variables, which
+    # are interpolated linearly.
+    if uses_entropy_projection(surface_integral) &&
+       !(equations isa AbstractEquationsParabolic)
+        face_traces_cons2entropy!(u_storage, equations)
+        interpolate_lgl_to_gauss_face_storage!(u_storage, dg, cache)
+        face_traces_entropy2cons!(u_storage, equations)
+    else
+        interpolate_lgl_to_gauss_face_storage!(u_storage, dg, cache)
+    end
+    return nothing
+end
+
+function face_traces_cons2entropy!(u_storage, equations)
+    @threaded for iface in axes(u_storage, 4)
+        for side in axes(u_storage, 1), k in axes(u_storage, 3)
+            u_k = SVector(ntuple(@inline(v -> u_storage[side, v, k, iface]),
+                                 Val(nvariables(equations))))
+            w_k = cons2entropy(u_k, equations)
+            for v in eachvariable(equations)
+                u_storage[side, v, k, iface] = w_k[v]
+            end
+        end
+    end
+    return nothing
+end
+
+function face_traces_entropy2cons!(u_storage, equations)
+    @threaded for iface in axes(u_storage, 4)
+        for side in axes(u_storage, 1), k in axes(u_storage, 3)
+            w_k = SVector(ntuple(@inline(v -> u_storage[side, v, k, iface]),
+                                 Val(nvariables(equations))))
+            u_k = entropy2cons(w_k, equations)
+            for v in eachvariable(equations)
+                u_storage[side, v, k, iface] = u_k[v]
+            end
+        end
+    end
+    return nothing
 end
 
 function interpolate_lgl_to_gauss_face_storage!(u_storage, dg, cache)

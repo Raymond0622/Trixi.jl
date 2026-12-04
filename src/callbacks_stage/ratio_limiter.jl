@@ -76,7 +76,8 @@ Currently implemented for [`CompressibleEulerEquations1D`](@ref) and
 [`GaussLegendreBasis`](@ref), which is the setting where the Gauss face states are
 reconstructed from entropy variables.
 """
-struct RatioLimiter{PreLimiter <: PositivityPreservingLimiterLiuZhang, RealT <: Real}
+struct RatioLimiter{PreLimiter <: PositivityPreservingLimiterLiuZhang, RealT <: Real,
+                    Reconstruction}
     pre_limiter!::PreLimiter
     margin::RealT
     ratio_threshold::RealT
@@ -85,6 +86,11 @@ struct RatioLimiter{PreLimiter <: PositivityPreservingLimiterLiuZhang, RealT <: 
     bound_factor::RealT
     speed_factor::RealT
     limiting_coefficients::Vector{RealT}
+    # `nothing` for a Gauss basis (reconstructed states are the faces). For an LGL
+    # basis with `VolumeIntegralWeakFormGauss(; entropy_projection = true)`, the
+    # reconstructed states are the volume Gauss points `u(I v)`; the faces are LGL
+    # nodes. Holds `I` (LGL → Gauss interpolation).
+    reconstruction::Reconstruction
 end
 
 function RatioLimiter(pre_limiter!::PositivityPreservingLimiterLiuZhang,
@@ -113,10 +119,11 @@ function RatioLimiter(pre_limiter!::PositivityPreservingLimiterLiuZhang,
 
     ratio_threshold = calc_ratio_limiter_threshold(dg.basis, margin)
     limiting_coefficients = ones(RealT, nelements(dg, cache))
+    reconstruction = ratio_limiter_reconstruction(dg)
 
     return RatioLimiter(pre_limiter!, margin, ratio_threshold, Int(max_iterations),
                         Symbol(face_bounds), bound_factor, speed_factor,
-                        limiting_coefficients)
+                        limiting_coefficients, reconstruction)
 end
 
 function check_ratio_limiter_setup(mesh::TreeMesh{1},
@@ -130,6 +137,23 @@ function check_ratio_limiter_setup(mesh::TreeMesh{2},
                                    dg::DGSEM{<:GaussLegendreBasis})
     return nothing
 end
+
+# LGL storage, Gauss-quadrature weak form with entropy projection (1D)
+function check_ratio_limiter_setup(mesh::TreeMesh{1},
+                                   equations::CompressibleEulerEquations1D,
+                                   dg::DGSEM{<:LobattoLegendreBasis, <:Any, <:Any,
+                                             <:VolumeIntegralWeakFormGauss{true}})
+    return nothing
+end
+
+ratio_limiter_reconstruction(dg) = nothing
+function ratio_limiter_reconstruction(dg::DGSEM{<:LobattoLegendreBasis})
+    I_lg, _, _ = gauss_volume_quadrature_operators(dg.basis)
+    return (; I_lg)
+end
+
+# Not used for the LGL reconstruction (the Gauss-point states are checked directly).
+calc_ratio_limiter_threshold(basis::LobattoLegendreBasis, margin) = floatmax(real(basis))
 
 function check_ratio_limiter_setup(mesh, equations, dg)
     throw(ArgumentError("RatioLimiter is only implemented for CompressibleEulerEquations1D/2D " *
@@ -212,7 +236,8 @@ function (limiter!::RatioLimiter)(u_ode, integrator, semi::AbstractSemidiscretiz
         mode = limiter!.face_bounds === :none ? 0 :
                (limiter!.face_bounds === :factor ? 1 : 2)
         face_check = (; mode, bound_factor = limiter!.bound_factor,
-                      speed_factor = limiter!.speed_factor)
+                      speed_factor = limiter!.speed_factor,
+                      reconstruction = limiter!.reconstruction)
         limiter_ratio!(u, limiter!.limiting_coefficients, limiter!.margin,
                        limiter!.ratio_threshold, limiter!.max_iterations, face_check,
                        mesh, equations, dg, cache)
@@ -242,6 +267,23 @@ end
                                           equations, dg)
     theta_lo = zero(margin)
     theta_hi = one(margin)
+
+    if face_check.reconstruction !== nothing
+        # LGL storage: check the reconstructed Gauss-point states directly (all modes)
+        ratio_limiter_gauss_states_pass(u, u_mean, theta_hi, margin, face_check,
+                                        element, mesh, equations, dg) &&
+            return theta_hi
+        for _ in 1:max_iterations
+            theta = 0.5f0 * (theta_lo + theta_hi)
+            if ratio_limiter_gauss_states_pass(u, u_mean, theta, margin, face_check,
+                                               element, mesh, equations, dg)
+                theta_lo = theta
+            else
+                theta_hi = theta
+            end
+        end
+        return theta_lo
+    end
 
     if face_check.mode == 0
         # 1. skip: the ratio test guarantees admissible faces
@@ -474,6 +516,8 @@ end
     rho = first(prim)
     p = last(prim)
     (isfinite(rho) && isfinite(p) && rho > 0 && p > 0) || return false
+    # `face_bounds = :none`: admissibility with margin only
+    face_check.mode == 0 && return true
 
     rho_min, rho_max, p_min, p_max, speed_max, vel_min, vel_max = bounds
     slack = ratio_limiter_slack(typeof(rho))
@@ -590,6 +634,40 @@ end
                                                              element), equations)
         end
         ratio_limiter_face_state_ok(v_face, q_target, bounds, face_check, equations) ||
+            return false
+    end
+    return true
+end
+
+# LGL storage with `VolumeIntegralWeakFormGauss(; entropy_projection = true)`:
+# blended nodes admissible, and every reconstructed Gauss-point state
+# `u(Σ_j I[q, j] v(u_j(θ)))` passes the margin (and bounds) test of a face state.
+@inline function ratio_limiter_gauss_states_pass(u, u_mean, theta, margin, face_check,
+                                                 element, mesh::TreeMesh{1},
+                                                 equations, dg)
+    I_lg = face_check.reconstruction.I_lg
+    q_target = margin * ratio_limiter_inverse_temperature(u_mean, equations)
+
+    u_node = ratio_limiter_blended_node(u, u_mean, theta, equations, dg, 1, element)
+    ratio_limiter_admissible(u_node, equations) || return false
+    bounds = ratio_limiter_init_bounds(u_node, equations)
+    for i in 2:nnodes(dg)
+        u_node = ratio_limiter_blended_node(u, u_mean, theta, equations, dg, i, element)
+        ratio_limiter_admissible(u_node, equations) || return false
+        bounds = ratio_limiter_update_bounds(bounds, u_node, equations)
+    end
+
+    for q in axes(I_lg, 1)
+        v_q = I_lg[q, 1] *
+              cons2entropy(ratio_limiter_blended_node(u, u_mean, theta, equations, dg,
+                                                      1, element), equations)
+        for i in 2:nnodes(dg)
+            v_q = v_q +
+                  I_lg[q, i] *
+                  cons2entropy(ratio_limiter_blended_node(u, u_mean, theta, equations,
+                                                          dg, i, element), equations)
+        end
+        ratio_limiter_face_state_ok(v_q, q_target, bounds, face_check, equations) ||
             return false
     end
     return true
