@@ -119,7 +119,7 @@ function RatioLimiter(pre_limiter!::PositivityPreservingLimiterLiuZhang,
 
     ratio_threshold = calc_ratio_limiter_threshold(dg.basis, margin)
     limiting_coefficients = ones(RealT, nelements(dg, cache))
-    reconstruction = ratio_limiter_reconstruction(dg)
+    reconstruction = ratio_limiter_reconstruction(dg, equations)
 
     return RatioLimiter(pre_limiter!, margin, ratio_threshold, Int(max_iterations),
                         Symbol(face_bounds), bound_factor, speed_factor,
@@ -146,10 +146,38 @@ function check_ratio_limiter_setup(mesh::TreeMesh{1},
     return nothing
 end
 
-ratio_limiter_reconstruction(dg) = nothing
-function ratio_limiter_reconstruction(dg::DGSEM{<:LobattoLegendreBasis})
+# LGL storage, Gauss-quadrature weak form with entropy projection (2D, conforming
+# `TreeMesh` or curved `P4estMesh`): the reconstructed states are the volume Gauss points
+# `u((I ⊗ I) v)` and the Gauss face nodes `u(I v_face)`.
+function check_ratio_limiter_setup(mesh::Union{TreeMesh{2}, P4estMesh{2}},
+                                   equations::CompressibleEulerEquations2D,
+                                   dg::DGSEM{<:LobattoLegendreBasis, <:Any, <:Any,
+                                             <:VolumeIntegralWeakFormGauss{true}})
+    return nothing
+end
+
+# LGL storage, Gauss-quadrature weak form with entropy projection (3D, conforming
+# periodic `TreeMesh`): volume Gauss points `u((I ⊗ I ⊗ I) v)` and Gauss face nodes
+# `u((I ⊗ I) v_face)`.
+function check_ratio_limiter_setup(mesh::TreeMesh{3},
+                                   equations::CompressibleEulerEquations3D,
+                                   dg::DGSEM{<:LobattoLegendreBasis, <:Any, <:Any,
+                                             <:VolumeIntegralWeakFormGauss{true}})
+    return nothing
+end
+
+ratio_limiter_reconstruction(dg, equations) = nothing
+function ratio_limiter_reconstruction(dg::DGSEM{<:LobattoLegendreBasis}, equations)
     I_lg, _, _ = gauss_volume_quadrature_operators(dg.basis)
-    return (; I_lg)
+    ndims(equations) == 1 && return (; I_lg)
+    # per-thread buffers for v(u_L) and (I ⊗ ... ⊗ I) v(u_L)
+    n = nnodes(dg)
+    dims = ntuple(_ -> n, ndims(equations))
+    buffer() = [Array{real(dg), ndims(equations) + 1}(undef, nvariables(equations),
+                                                       dims...)
+                for _ in 1:Threads.maxthreadid()]
+    return (; I_lg, v_threaded = buffer(), v_gauss_threaded = buffer(),
+            tmp_threaded = buffer(), tmp2_threaded = buffer())
 end
 
 # Not used for the LGL reconstruction (the Gauss-point states are checked directly).
@@ -157,7 +185,9 @@ calc_ratio_limiter_threshold(basis::LobattoLegendreBasis, margin) = floatmax(rea
 
 function check_ratio_limiter_setup(mesh, equations, dg)
     throw(ArgumentError("RatioLimiter is only implemented for CompressibleEulerEquations1D/2D " *
-                        "on a TreeMesh with a GaussLegendreBasis; got mesh $(typeof(mesh)), " *
+                        "on a TreeMesh with a GaussLegendreBasis, or with LGL storage and " *
+                        "`VolumeIntegralWeakFormGauss(; entropy_projection = true)` " *
+                        "(2D: TreeMesh or P4estMesh; 3D: TreeMesh); got mesh $(typeof(mesh)), " *
                         "equations $(typeof(equations)), and solver $(typeof(dg))."))
 end
 
@@ -505,6 +535,7 @@ end
 
 @inline ratio_limiter_velocity(prim::SVector{3}) = SVector(prim[2])
 @inline ratio_limiter_velocity(prim::SVector{4}) = SVector(prim[2], prim[3])
+@inline ratio_limiter_velocity(prim::SVector{5}) = SVector(prim[2], prim[3], prim[4])
 
 # Check one reconstructed face state against the nodal bounds.
 @inline function ratio_limiter_face_state_ok(v_face, q_target, bounds, face_check,
@@ -671,5 +702,132 @@ end
             return false
     end
     return true
+end
+
+# LGL storage with `VolumeIntegralWeakFormGauss(; entropy_projection = true)` (2D):
+# blended nodes admissible, and every reconstructed state passes the margin (and
+# bounds) test of a face state: the volume Gauss points `u((I ⊗ I) v(u(θ)))` used by the
+# volume integral and the Gauss face nodes `u(I v(u_face(θ)))` used by the Riemann
+# fluxes and the ECAV residual.
+@inline function ratio_limiter_gauss_states_pass(u, u_mean, theta, margin, face_check,
+                                                 element,
+                                                 mesh::Union{TreeMesh{2},
+                                                             P4estMesh{2}},
+                                                 equations, dg)
+    (; I_lg) = face_check.reconstruction
+    tid = Threads.threadid()
+    v_nodes = face_check.reconstruction.v_threaded[tid]
+    v_gauss = face_check.reconstruction.v_gauss_threaded[tid]
+    tmp = face_check.reconstruction.tmp_threaded[tid]
+    q_target = margin * ratio_limiter_inverse_temperature(u_mean, equations)
+    n = nnodes(dg)
+
+    u_node = ratio_limiter_blended_node(u, u_mean, theta, equations, dg, 1, 1, element)
+    ratio_limiter_admissible(u_node, equations) || return false
+    bounds = ratio_limiter_init_bounds(u_node, equations)
+    for j in eachnode(dg), i in eachnode(dg)
+        u_node = ratio_limiter_blended_node(u, u_mean, theta, equations, dg, i, j,
+                                            element)
+        ratio_limiter_admissible(u_node, equations) || return false
+        bounds = ratio_limiter_update_bounds(bounds, u_node, equations)
+        set_node_vars!(v_nodes, cons2entropy(u_node, equations), equations, dg, i, j)
+    end
+
+    # volume Gauss points
+    multiply_dimensionwise!(v_gauss, I_lg, v_nodes, tmp)
+    for j in eachnode(dg), i in eachnode(dg)
+        ratio_limiter_face_state_ok(get_node_vars(v_gauss, equations, dg, i, j),
+                                    q_target, bounds, face_check, equations) ||
+            return false
+    end
+
+    # Gauss face nodes: ξ = -1, +1 (along η) and η = -1, +1 (along ξ)
+    for k in eachnode(dg)
+        v_xm = v_xp = v_ym = v_yp = zero(get_node_vars(v_nodes, equations, dg, 1, 1))
+        for l in eachnode(dg)
+            v_xm = v_xm + I_lg[k, l] * get_node_vars(v_nodes, equations, dg, 1, l)
+            v_xp = v_xp + I_lg[k, l] * get_node_vars(v_nodes, equations, dg, n, l)
+            v_ym = v_ym + I_lg[k, l] * get_node_vars(v_nodes, equations, dg, l, 1)
+            v_yp = v_yp + I_lg[k, l] * get_node_vars(v_nodes, equations, dg, l, n)
+        end
+        for v_face in (v_xm, v_xp, v_ym, v_yp)
+            ratio_limiter_face_state_ok(v_face, q_target, bounds, face_check,
+                                        equations) || return false
+        end
+    end
+    return true
+end
+
+# `ratio_limiter_blend!` for a curved `P4estMesh{2}` (the blend is nodal, so it is
+# the same as on a `TreeMesh{2}`; the cell average `ū` is J-weighted)
+@inline function ratio_limiter_blend!(u, u_mean, theta, element, mesh::P4estMesh{2},
+                                      equations, dg)
+    for j in eachnode(dg), i in eachnode(dg)
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+        set_node_vars!(u, ratio_limiter_blend(u_node, u_mean, theta),
+                       equations, dg, i, j, element)
+    end
+    return nothing
+end
+
+# LGL storage with `VolumeIntegralWeakFormGauss(; entropy_projection = true)` (3D):
+# blended nodes admissible, and the volume Gauss points `u((I ⊗ I ⊗ I) v(u(θ)))` and the
+# Gauss face nodes `u((I ⊗ I) v(u_face(θ)))` pass the margin (and bounds) test.
+@inline function ratio_limiter_gauss_states_pass(u, u_mean, theta, margin, face_check,
+                                                 element, mesh::TreeMesh{3},
+                                                 equations, dg)
+    (; I_lg) = face_check.reconstruction
+    tid = Threads.threadid()
+    v_nodes = face_check.reconstruction.v_threaded[tid]
+    v_gauss = face_check.reconstruction.v_gauss_threaded[tid]
+    tmp = face_check.reconstruction.tmp_threaded[tid]
+    tmp2 = face_check.reconstruction.tmp2_threaded[tid]
+    q_target = margin * ratio_limiter_inverse_temperature(u_mean, equations)
+    n = nnodes(dg)
+
+    u_node = ratio_limiter_blended_node(u, u_mean, theta, equations, dg, 1, 1, 1,
+                                        element)
+    ratio_limiter_admissible(u_node, equations) || return false
+    bounds = ratio_limiter_init_bounds(u_node, equations)
+    for k in eachnode(dg), j in eachnode(dg), i in eachnode(dg)
+        u_node = ratio_limiter_blended_node(u, u_mean, theta, equations, dg, i, j, k,
+                                            element)
+        ratio_limiter_admissible(u_node, equations) || return false
+        bounds = ratio_limiter_update_bounds(bounds, u_node, equations)
+        set_node_vars!(v_nodes, cons2entropy(u_node, equations), equations, dg,
+                       i, j, k)
+    end
+
+    # volume Gauss points
+    multiply_dimensionwise!(v_gauss, I_lg, v_nodes, tmp, tmp2)
+    for k in eachnode(dg), j in eachnode(dg), i in eachnode(dg)
+        ratio_limiter_face_state_ok(get_node_vars(v_gauss, equations, dg, i, j, k),
+                                    q_target, bounds, face_check, equations) ||
+            return false
+    end
+
+    # Gauss face nodes of the six faces
+    for direction in 1:6, b in eachnode(dg), a in eachnode(dg)
+        v_face = zero(get_node_vars(v_nodes, equations, dg, 1, 1, 1))
+        for m in eachnode(dg), l in eachnode(dg)
+            i, j, k = lgl_face_node_indices_3d(direction, l, m, n)
+            v_face = v_face +
+                     I_lg[a, l] * I_lg[b, m] *
+                     get_node_vars(v_nodes, equations, dg, i, j, k)
+        end
+        ratio_limiter_face_state_ok(v_face, q_target, bounds, face_check,
+                                    equations) || return false
+    end
+    return true
+end
+
+@inline function ratio_limiter_blend!(u, u_mean, theta, element, mesh::TreeMesh{3},
+                                      equations, dg)
+    for k in eachnode(dg), j in eachnode(dg), i in eachnode(dg)
+        u_node = get_node_vars(u, equations, dg, i, j, k, element)
+        set_node_vars!(u, ratio_limiter_blend(u_node, u_mean, theta),
+                       equations, dg, i, j, k, element)
+    end
+    return nothing
 end
 end # @muladd

@@ -85,7 +85,9 @@ function create_cache(mesh::TreeMesh{2}, equations,
     gauss_volume_out_threaded = [A3d(undef, nvars, n, n)
                                  for _ in 1:Threads.maxthreadid()]
     gauss_volume_entropy_projection = Val(uses_entropy_projection(volume_integral))
-    return (; gauss_volume_interp = I_lg, gauss_volume_Qhat = Qhat,
+    # parabolic part at the Gauss points, see lgl_gauss_parabolic_at_gauss.jl
+    gauss_parabolic = gauss_parabolic_cache_or_nothing(mesh, equations, dg, uEltype)
+    return (; gauss_parabolic, gauss_volume_interp = I_lg, gauss_volume_Qhat = Qhat,
             gauss_volume_R = R, gauss_volume_u_threaded, gauss_volume_f_threaded,
             gauss_volume_tmp_threaded, gauss_volume_out_threaded,
             gauss_volume_entropy_projection)
@@ -2122,11 +2124,17 @@ function interpolate_lgl_to_gauss_face_traces!(u_storage, equations, dg, cache,
     return nothing
 end
 
+# `ntuple` with an `@inline` closure cannot be used inside `@threaded` (Polyester
+# rewrites the closure and fails with `UndefVarError: inline`), hence this helper.
+@inline function get_face_storage_vars(u_storage, equations, side, k, iface)
+    return SVector(ntuple(@inline(v -> u_storage[side, v, k, iface]),
+                          Val(nvariables(equations))))
+end
+
 function face_traces_cons2entropy!(u_storage, equations)
     @threaded for iface in axes(u_storage, 4)
         for side in axes(u_storage, 1), k in axes(u_storage, 3)
-            u_k = SVector(ntuple(@inline(v -> u_storage[side, v, k, iface]),
-                                 Val(nvariables(equations))))
+            u_k = get_face_storage_vars(u_storage, equations, side, k, iface)
             w_k = cons2entropy(u_k, equations)
             for v in eachvariable(equations)
                 u_storage[side, v, k, iface] = w_k[v]
@@ -2139,8 +2147,7 @@ end
 function face_traces_entropy2cons!(u_storage, equations)
     @threaded for iface in axes(u_storage, 4)
         for side in axes(u_storage, 1), k in axes(u_storage, 3)
-            w_k = SVector(ntuple(@inline(v -> u_storage[side, v, k, iface]),
-                                 Val(nvariables(equations))))
+            w_k = get_face_storage_vars(u_storage, equations, side, k, iface)
             u_k = entropy2cons(w_k, equations)
             for v in eachvariable(equations)
                 u_storage[side, v, k, iface] = u_k[v]

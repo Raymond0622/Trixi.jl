@@ -257,6 +257,16 @@
 
         # ==== shared parabolic terms ====
 
+        if has_gauss_parabolic(cache)
+            # LGL storage with `LGL_GAUSS_PARABOLIC_AT_GAUSS[] = true`: gradient,
+            # fluxes, ECAV dissipation and divergence at the Gauss points
+            # (lgl_gauss_parabolic_at_gauss.jl)
+            rhs_parabolic_gauss!(du, u, t, mesh, equations, equations_parabolic,
+                                 equations_artificial_viscosity,
+                                 boundary_conditions_parabolic, dg, parabolic_scheme,
+                                 cache, cache_parabolic, entropy_residual)
+        else
+
         # Convert conservative variables to a form more suitable for viscous flux calculations
         @trixi_timeit timer() "transform variables" begin
             transform_variables!(u_transformed, u, mesh, equations_parabolic,
@@ -304,6 +314,7 @@
                                                                  boundary_conditions_parabolic,
                                                                  dg, parabolic_scheme,
                                                                  cache, t)
+        end # has_gauss_parabolic(cache)
 
         # Apply Jacobian from mapping to reference element
         @trixi_timeit_ext backend timer() "Jacobian" begin

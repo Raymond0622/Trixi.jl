@@ -57,6 +57,8 @@ include("dg_2d_parabolic.jl")
 include("dg_3d.jl")
 include("dg_3d_parabolic.jl")
 include("dg_3d_artificial_viscosity.jl")
+include("dg_3d_lgl_gauss_quadrature.jl")
+include("lgl_gauss_parabolic_at_gauss.jl")
 
 # Auxiliary functions that are specialized on this solver
 # as well as specialized implementations used to improve performance

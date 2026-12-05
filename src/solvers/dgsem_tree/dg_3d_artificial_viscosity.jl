@@ -248,6 +248,8 @@
         return nothing
     end
 
+    const ECAV_SIGNED_3D = Ref(true)
+
     function calc_ecav_coefficients!(flux_parabolic, gradients, entropy_residual,
                                      equations, mesh::TreeMesh{3}, dg, cache)
         flux_parabolic_x, flux_parabolic_y, flux_parabolic_z = flux_parabolic
@@ -283,10 +285,15 @@
             # Scale viscous flux by ecav coefficient.
             # Note: we usually use "-min(0, entropy_residual)" to define the ECAV coefficient, but we
             # flip the sign to account for the fact that viscous terms are negated by convention in Trixi.jl.
-            ecav_coefficient = regularized_ratio(min(0, entropy_residual[element]),
-                                                 element_viscous_dissipation)
-
-            ecav_coefficient = entropy_residual[element]/element_viscous_dissipation
+            # `ECAV_SIGNED_3D[] = true` (previous default here): signed coefficient that
+            # cancels the element entropy residual exactly (may be anti-dissipative).
+            # `false`: dissipative ECAV with `min(0, ⋅)`.
+            ecav_coefficient = if ECAV_SIGNED_3D[]
+                entropy_residual[element] / element_viscous_dissipation
+            else
+                regularized_ratio(min(0, entropy_residual[element]),
+                                  element_viscous_dissipation)
+            end
             #ecav_coefficient = 0.0;   
             #cache.artificial_viscosity.norm_coefficients[end] += ecav_coefficient * ecav_coefficient        
             cache.artificial_viscosity.coefficients[element] = -ecav_coefficient # save output
@@ -565,6 +572,16 @@
                                    dg.surface_integral, dg, cache)
         end
 
+        if has_gauss_parabolic(cache)
+            # LGL storage with `LGL_GAUSS_PARABOLIC_AT_GAUSS[] = true`: gradient,
+            # fluxes, ECAV dissipation and divergence at the Gauss points
+            # (lgl_gauss_parabolic_at_gauss.jl)
+            rhs_parabolic_gauss!(du, u, t, mesh, equations, equations_parabolic,
+                                    equations_artificial_viscosity,
+                                    boundary_conditions_parabolic, dg, parabolic_scheme,
+                                    cache, cache_parabolic, entropy_residual)
+        else
+
         # ==== shared parabolic terms ====
 
         # Convert conservative variables to a form more suitable for viscous flux calculations
@@ -624,6 +641,7 @@
                                                                  boundary_conditions_parabolic,
                                                                  dg, parabolic_scheme,
                                                                  cache, t)
+        end # has_gauss_parabolic(cache)
 
         # Apply Jacobian from mapping to reference element
         @trixi_timeit_ext backend timer() "Jacobian" begin

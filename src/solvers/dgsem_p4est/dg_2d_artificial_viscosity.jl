@@ -67,7 +67,7 @@
                                      equations, mesh::P4estMesh{2}, dg, cache)
         (; inverse_jacobian) = cache.elements
 
-        for element in eachelement(dg, cache)
+        @threaded for element in eachelement(dg, cache)
             element_viscous_dissipation = zero(real(dg))
             for j in eachnode(dg), i in eachnode(dg)
                 flux_parabolic_x_node = get_node_vars(flux_parabolic[1], equations, dg,

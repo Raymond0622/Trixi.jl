@@ -69,7 +69,9 @@ function create_cache(mesh::TreeMesh{1}, equations,
     gauss_volume_u_threaded = [A2d(undef, nvars, n) for _ in 1:Threads.maxthreadid()]
     gauss_volume_f_threaded = [A2d(undef, nvars, n) for _ in 1:Threads.maxthreadid()]
     gauss_volume_entropy_projection = Val(uses_entropy_projection(volume_integral))
-    return (; gauss_volume_interp = I_lg, gauss_volume_Qhat = Qhat,
+    # parabolic part at the Gauss points, see lgl_gauss_parabolic_at_gauss.jl
+    gauss_parabolic = gauss_parabolic_cache_or_nothing(mesh, equations, dg, uEltype)
+    return (; gauss_parabolic, gauss_volume_interp = I_lg, gauss_volume_Qhat = Qhat,
             gauss_volume_R = R, gauss_volume_u_threaded, gauss_volume_f_threaded,
             gauss_volume_entropy_projection)
 end
