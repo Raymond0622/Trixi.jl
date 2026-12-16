@@ -8,6 +8,10 @@ for human readability.
 ## Changes in the v0.17 lifecycle
 
 #### Added
+- Entropy-correction artificial viscosity (ECAV) on moving, deforming curvilinear meshes in ALE form
+  for the 2D compressible Euler and Navier-Stokes equations (`SemidiscretizationALE`, `ALEMesh2D`):
+  `J` is advanced with the discrete GCL, the cell entropy residual includes the moving-mesh terms,
+  and the solver is multithreaded. Examples in `examples/ale_2d_dgsem`.
 - Contour plotting using Makie.jl is now supported for `PlotData2DCartesian` data ([#3238]).
 - TimerOutputs.jl v1 is now supported in addition to v0.5 ([#3172]).
   When TimerOutputs.jl v1 is used, the new preference `Trixi.set_timer_bars!`

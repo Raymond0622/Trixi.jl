@@ -199,6 +199,7 @@ include("semidiscretization/semidiscretization_coupled_p4est.jl")
 include("time_integration/time_integration.jl")
 include("callbacks_step/callbacks_step.jl")
 include("callbacks_stage/callbacks_stage.jl")
+include("semidiscretization/semidiscretization_ale.jl")
 include("semidiscretization/semidiscretization_euler_gravity.jl")
 # Special elixirs such as `convergence_test`
 include("auxiliary/special_elixirs.jl")
@@ -360,6 +361,12 @@ export SemidiscretizationHyperbolicParabolic
 export have_constant_diffusivity, max_diffusivity
 
 export SemidiscretizationArtificialViscosity, EntropyCorrectionArtificialViscosity
+export ALEMesh2D, ALEStaticMotion, ALEBlendedRigidMotion, SemidiscretizationALE,
+       BoundaryConditionALEFarField, BoundaryConditionALESlipWall,
+       BoundaryConditionALENoSlipWall, StepsizeCallbackALE, AnalysisCallbackALE,
+       SaveSolutionCallbackALE,
+       rhs_ale!, ale_diagnostics, ale_max_dt, ale_node_coordinates,
+       ale_conservative_variables, ale_l2_error, ale_wall_loads
 export SemidiscretizationHyperbolicSplit
 
 export SemidiscretizationEulerAcoustics
