@@ -741,15 +741,17 @@ function calc_parabolic_fluxes!(flux_parabolic,
     return nothing
 end
 
-# TODO: parabolic; decide if we should keep this, and if so, extend to 3D.
-function get_unsigned_normal_vector_2d(direction)
+# Unit normal vector pointing out of the domain at a boundary in the given `direction`,
+# i.e., 1 => -x, 2 => +x, 3 => -y, 4 => +y
+@inline function get_outward_normal_vector_2d(direction, ::Type{RealT}) where {RealT}
     if direction > 4 || direction < 1
         error("Direction = $direction; in 2D, direction should be 1, 2, 3, or 4.")
     end
+    sign_normal = isodd(direction) ? -one(RealT) : one(RealT)
     if direction == 1 || direction == 2
-        return SVector(1.0, 0.0)
+        return SVector(sign_normal, zero(RealT))
     else
-        return SVector(0.0, 1.0)
+        return SVector(zero(RealT), sign_normal)
     end
 end
 
@@ -807,6 +809,9 @@ function calc_boundary_flux_by_direction_gradient!(surface_flux_values::Abstract
                                        equations_parabolic, dg, cache)
     end
 
+    normal_direction = get_outward_normal_vector_2d(direction,
+                                                    eltype(node_coordinates))
+
     @threaded for boundary in first_boundary:last_boundary
         @inbounds begin
             # Get neighboring element
@@ -830,7 +835,7 @@ function calc_boundary_flux_by_direction_gradient!(surface_flux_values::Abstract
                 x = get_node_coords(node_coordinates, equations_parabolic, dg,
                                     i, boundary)
                 flux = boundary_condition(flux_inner, u_inner,
-                                          get_unsigned_normal_vector_2d(direction),
+                                          normal_direction,
                                           x, t, Gradient(), equations_parabolic)
 
                 # Copy flux to left and right element storage
@@ -901,6 +906,15 @@ function calc_boundary_flux_by_direction_divergence!(surface_flux_values::Abstra
                                        equations_parabolic, dg, cache)
     end
 
+    normal_direction = get_outward_normal_vector_2d(direction,
+                                                    eltype(node_coordinates))
+    # `cache.boundaries.u` and `surface_flux_values` contain fluxes in positive
+    # coordinate direction. Boundary conditions receive and return fluxes in outward
+    # normal direction, as for the other mesh types (see, e.g., `prolong2boundaries!`
+    # for the `P4estMesh`). Both differ by a sign at boundaries in negative coordinate
+    # directions.
+    sign_normal = isodd(direction) ? -1 : 1
+
     @threaded for boundary in first_boundary:last_boundary
         @inbounds begin
             # Get neighboring element
@@ -921,17 +935,19 @@ function calc_boundary_flux_by_direction_divergence!(surface_flux_values::Abstra
 
                 # TODO: add a field in `cache.boundaries` for gradient information.
                 # Here, we pass in `u_inner = nothing` since we overwrite cache.boundaries.u with gradient information.
-                # This currently works with Dirichlet/Neuman boundary conditions for LaplaceDiffusion2D and
+                # This currently works with Dirichlet/Neumann boundary conditions for LaplaceDiffusion2D and
                 # NoSlipWall/Adiabatic boundary conditions for CompressibleNavierStokesDiffusion2D as of 2022-6-27.
                 # It will not work with implementations which utilize `u_inner` to impose boundary conditions, such as
                 # the `Slip` boundary condition, which can be imposed to realize reflective or symmetric boundaries.
-                flux = boundary_condition(flux_inner, nothing,
-                                          get_unsigned_normal_vector_2d(direction),
+                flux = boundary_condition(sign_normal * flux_inner, nothing,
+                                          normal_direction,
                                           x, t, Divergence(), equations_parabolic)
 
-                # Copy flux to left and right element storage
+                # Convert back to the flux in positive coordinate direction and copy it to
+                # the element storage
                 for v in eachvariable(equations_parabolic)
-                    surface_flux_values[v, i, direction, neighbor] = flux[v]
+                    surface_flux_values[v, i, direction, neighbor] = sign_normal *
+                                                                     flux[v]
                 end
             end
         end
@@ -1266,6 +1282,9 @@ function calc_volume_integral_gradient!(gradients, u_transformed,
 
     @threaded for element in eachelement(dg, cache)
         @inbounds begin
+            set_zero_element!(gradients_x, element)
+            set_zero_element!(gradients_y, element)
+
             # Calculate volume terms in one element,
             # corresponds to `kernel` functions for the hyperbolic part of the flux
             for j in eachnode(dg), i in eachnode(dg)
@@ -1324,6 +1343,8 @@ function calc_volume_integral_gradient!(gradients, u_transformed,
     @unpack gauss_volume_Qhat, gauss_volume_R = cache
     gradients_x, gradients_y = gradients
     @threaded for element in eachelement(dg, cache)
+        set_zero_element!(gradients_x, element)
+        set_zero_element!(gradients_y, element)
         add_gauss_weak_form!(gradients_x, gauss_volume_Qhat, gauss_volume_R,
                              u_transformed, element, dg, cache)
         add_gauss_weak_form!(gradients_y, gauss_volume_R, gauss_volume_Qhat,
@@ -1409,7 +1430,8 @@ function calc_surface_integral_gradient!(gradients,
 
     gradients_x, gradients_y = gradients
 
-    # Note that all fluxes have been computed with outward-pointing normal vectors.
+    # Note that the numerical traces do not include the sign of the outward normal vector,
+    # which is applied below.
     # We also use explicit assignments instead of `+=` to let `@muladd` turn these
     # into FMAs (see comment at the top of the file).
     factor = inverse_weights[1] # For LGL basis: Identical to weighted boundary interpolation at x = ±1
@@ -1519,7 +1541,8 @@ function calc_surface_integral_gradient!(gradients,
 
     gradients_x, gradients_y = gradients
 
-    # Note that all fluxes have been computed with outward-pointing normal vectors.
+    # Note that the numerical traces do not include the sign of the outward normal vector,
+    # which is applied below.
     # We also use explicit assignments instead of `+=` to let `@muladd` turn these
     # into FMAs (see comment at the top of the file).
 
@@ -1541,37 +1564,43 @@ function calc_surface_integral_gradient!(gradients,
                     surface_flux_minus = surface_flux_values[v, l, 1, element]
                     surface_flux_plus = surface_flux_values[v, l, 2, element]
                     for ii in eachnode(dg)
+                        factor_minus = boundary_interpolation_inverse_weights[ii, 1]
+                        factor_plus = boundary_interpolation_inverse_weights[ii, 2]
+
                         # surface at -x
-                        gradients_x[v, ii, l, element] = (gradients_x[v, ii, l,
+                        gradients_x[v, ii, l, element] = (gradients_x[v,
+                                                                      ii, l,
                                                                       element] -
                                                           surface_flux_minus *
-                                                          boundary_interpolation_inverse_weights[ii,
-                                                                                                 1])
+                                                          factor_minus)
 
                         # surface at +x
-                        gradients_x[v, ii, l, element] = (gradients_x[v, ii, l,
+                        gradients_x[v, ii, l, element] = (gradients_x[v,
+                                                                      ii, l,
                                                                       element] +
                                                           surface_flux_plus *
-                                                          boundary_interpolation_inverse_weights[ii,
-                                                                                                 2])
+                                                          factor_plus)
                     end
 
                     surface_flux_minus = surface_flux_values[v, l, 3, element]
                     surface_flux_plus = surface_flux_values[v, l, 4, element]
                     for jj in eachnode(dg)
+                        factor_minus = boundary_interpolation_inverse_weights[jj, 1]
+                        factor_plus = boundary_interpolation_inverse_weights[jj, 2]
+
                         # surface at -y
-                        gradients_y[v, l, jj, element] = (gradients_y[v, l, jj,
+                        gradients_y[v, l, jj, element] = (gradients_y[v,
+                                                                      l, jj,
                                                                       element] -
                                                           surface_flux_minus *
-                                                          boundary_interpolation_inverse_weights[jj,
-                                                                                                 1])
+                                                          factor_minus)
 
                         # surface at +y
-                        gradients_y[v, l, jj, element] = (gradients_y[v, l, jj,
+                        gradients_y[v, l, jj, element] = (gradients_y[v,
+                                                                      l, jj,
                                                                       element] +
                                                           surface_flux_plus *
-                                                          boundary_interpolation_inverse_weights[jj,
-                                                                                                 2])
+                                                          factor_plus)
                     end
                 end
             end
@@ -1581,25 +1610,11 @@ function calc_surface_integral_gradient!(gradients,
     return nothing
 end
 
-function reset_gradients!(gradients::NTuple{2}, dg::DG, cache)
-    gradients_x, gradients_y = gradients
-
-    set_zero!(gradients_x, dg, cache)
-    set_zero!(gradients_y, dg, cache)
-
-    return nothing
-end
-
 # Calculate the gradient of the transformed variables
 function calc_gradient!(backend::Nothing, gradients, u_transformed, t,
                         mesh::Union{TreeMesh{2}, TreeMesh{3}},
                         equations_parabolic, boundary_conditions_parabolic,
                         dg::DG, parabolic_scheme, cache)
-
-    # Reset gradients
-    @trixi_timeit timer() "reset gradients" begin
-        reset_gradients!(gradients, dg, cache)
-    end
 
     # Calculate volume integral
     @trixi_timeit timer() "volume integral" begin
@@ -1665,7 +1680,8 @@ function calc_gradient!(backend::Nothing, gradients, u_transformed, t,
     return nothing
 end
 
-function apply_jacobian_parabolic!(gradients::NTuple{2}, mesh::AbstractMesh{2},
+function apply_jacobian_parabolic!(gradients::NTuple{2},
+                                   mesh::AbstractTensorProductMesh{2},
                                    equations_parabolic::AbstractEquationsParabolic,
                                    dg::DG, cache)
     gradients_x, gradients_y = gradients

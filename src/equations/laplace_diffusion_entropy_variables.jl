@@ -73,41 +73,6 @@ function jacobian_entropy2cons(w, equations::CompressibleEulerEquations3D)
     return equations.diffusivity * ForwardDiff.jacobian(w -> entropy2cons(w, equations), w)
 end
 
-# Dirichlet and Neumann boundary conditions for use with parabolic solvers in weak form.
-# Note that these are general, so they apply to LaplaceDiffusionEntropyVariables in any
-# spatial dimension.
-@inline function (boundary_condition::BoundaryConditionDirichlet)(flux_inner, u_inner,
-                                                                  normal::AbstractVector,
-                                                                  x, t,
-                                                                  operator_type::Gradient,
-                                                                  equations_parabolic::LaplaceDiffusionEntropyVariables)
-    return boundary_condition.boundary_value_function(x, t, equations_parabolic)
-end
-
-@inline function (boundary_condition::BoundaryConditionDirichlet)(flux_inner, u_inner,
-                                                                  normal::AbstractVector,
-                                                                  x, t,
-                                                                  operator_type::Divergence,
-                                                                  equations_parabolic::LaplaceDiffusionEntropyVariables)
-    return flux_inner
-end
-
-@inline function (boundary_condition::BoundaryConditionNeumann)(flux_inner, u_inner,
-                                                                normal::AbstractVector,
-                                                                x, t,
-                                                                operator_type::Divergence,
-                                                                equations_parabolic::LaplaceDiffusionEntropyVariables)
-    return boundary_condition.boundary_normal_flux_function(x, t, equations_parabolic)
-end
-
-@inline function (boundary_condition::BoundaryConditionNeumann)(flux_inner, u_inner,
-                                                                normal::AbstractVector,
-                                                                x, t,
-                                                                operator_type::Gradient,
-                                                                equations_parabolic::LaplaceDiffusionEntropyVariables)
-    return flux_inner
-end
-
 include("laplace_diffusion_entropy_variables_1d.jl")
 include("laplace_diffusion_entropy_variables_2d.jl")
 include("laplace_diffusion_entropy_variables_3d.jl")

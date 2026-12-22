@@ -34,9 +34,9 @@
 # this strong-form gradient equals the weak-form gradient used on `TreeMesh{2}`
 # (the Gauss rules integrate the products exactly).
 
-function create_cache(mesh::P4estMesh{2}, equations,
-                      volume_integral::VolumeIntegralWeakFormGauss, dg::DG,
-                      cache_containers, uEltype)
+function create_cache_volume_integral(mesh::P4estMesh{2}, equations,
+                                      volume_integral::VolumeIntegralWeakFormGauss,
+                                      dg::DG, cache_containers, uEltype)
     if !(dg.surface_integral isa SurfaceIntegralWeakFormGauss &&
          mortar_uses_gauss_nodes(dg))
         throw(ArgumentError("`VolumeIntegralWeakFormGauss` on a `P4estMesh{2}` requires " *
@@ -425,6 +425,8 @@ function calc_volume_integral_gradient!(gradients, u_transformed,
     gradients_x, gradients_y = gradients
 
     @threaded for element in eachelement(dg, cache)
+        set_zero_element!(gradients_x, element)
+        set_zero_element!(gradients_y, element)
         tid = Threads.threadid()
         d_xi = cache.gauss_volume_u_threaded[tid]
         d_eta = cache.gauss_volume_f_threaded[tid]

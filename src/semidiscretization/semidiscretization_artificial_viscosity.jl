@@ -142,7 +142,7 @@ function SemidiscretizationArtificialViscosity(mesh, equations::Tuple,
 
     boundary_conditions, boundary_conditions_parabolic = boundary_conditions
 
-    cache = create_cache(mesh, equations, solver, RealT, uEltype)
+    cache = create_cache_hyperbolic(mesh, equations, solver, RealT, uEltype)
 
     ecav_choice = Symbol(ecav_choice) # also accept strings, e.g. "ecav_svv"
     F1D, F1D_star = svv_filter_matrices(mesh, solver, ecav_choice, VDM, filter)

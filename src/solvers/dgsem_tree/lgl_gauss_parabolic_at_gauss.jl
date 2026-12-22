@@ -30,7 +30,7 @@ function create_gauss_parabolic_cache(mesh::TreeMesh, equations, dg::DG, uEltype
                      VolumeIntegralWeakForm(),
                      MortarEntropy(basis_gauss; nodes = :gauss,
                                    reverse_quadrature = :gauss))
-    cache_gauss = create_cache(mesh, equations, dg_gauss, RealT, uEltype)
+    cache_gauss = create_cache_hyperbolic(mesh, equations, dg_gauss, RealT, uEltype)
     n = nnodes(dg)
     du_gauss = Array{uEltype, ndims(mesh) + 2}(undef, nvariables(equations),
                                                 ntuple(_ -> n, ndims(mesh))...,

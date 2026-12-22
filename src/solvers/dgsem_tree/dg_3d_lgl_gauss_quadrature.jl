@@ -27,9 +27,9 @@
 # Parabolic part at the Gauss points: see `LGL_GAUSS_PARABOLIC_AT_GAUSS` in
 # lgl_gauss_parabolic_at_gauss.jl.
 
-function create_cache(mesh::TreeMesh{3}, equations,
-                      volume_integral::VolumeIntegralWeakFormGauss, dg::DG,
-                      cache_containers, uEltype)
+function create_cache_volume_integral(mesh::TreeMesh{3}, equations,
+                                      volume_integral::VolumeIntegralWeakFormGauss,
+                                      dg::DG, cache_containers, uEltype)
     if !(dg.basis isa LobattoLegendreBasis &&
          dg.surface_integral isa SurfaceIntegralWeakFormGauss &&
          mortar_uses_gauss_nodes(dg))
@@ -307,6 +307,9 @@ function calc_volume_integral_gradient!(gradients, u_transformed, mesh::TreeMesh
     R = cache.gauss_volume_R
     gradients_x, gradients_y, gradients_z = gradients
     @threaded for element in eachelement(dg, cache)
+        set_zero_element!(gradients_x, element)
+        set_zero_element!(gradients_y, element)
+        set_zero_element!(gradients_z, element)
         add_gauss_weak_form_3d!(gradients_x, Q, R, R, u_transformed, element, dg, cache)
         add_gauss_weak_form_3d!(gradients_y, R, Q, R, u_transformed, element, dg, cache)
         add_gauss_weak_form_3d!(gradients_z, R, R, Q, u_transformed, element, dg, cache)
