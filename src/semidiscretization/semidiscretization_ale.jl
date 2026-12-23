@@ -31,6 +31,15 @@
 # no-slip moving walls) follow the same discretization; their dissipation is not credited
 # when computing ε_k.
 #
+# Parallelization: every loop of the right-hand side is written as a function of a single
+# element `(a, b)` (`ale_element!`), a single face node `(l, f, o)` (`ale_face_node!`) or a
+# single boundary node `(l, o)` (`ale_boundary_node!`). On CPUs (`Array` storage) these are
+# run with `Threads.@threads`; for other storage types (GPU arrays) or when a
+# KernelAbstractions.jl backend is passed explicitly, the same functions are run by
+# KernelAbstractions.jl kernels. Every element node is written by exactly one face node per
+# direction, so no atomics are needed. Diagnostics, errors, wall loads and output are
+# evaluated on the CPU (from host copies of the device arrays).
+#
 # This is a port of the Python prototypes `ecav2d.py` / `cl1_2d.py`; see
 # `examples/ale_2d_dgsem/` for the test cases.
 ###############################################################################
@@ -46,7 +55,8 @@ moving-mesh (ALE) ECAV solver [`SemidiscretizationALE`](@ref).
 - `reference_mapping(s, e)` maps logical coordinates `(s, e) ∈ [0, 1]^2` to the reference
   (time-independent) physical position `X::SVector{2}`.
 - `motion(X, t)` returns `(x, ẋ)`, the position and velocity at time `t` of the point whose
-  reference position is `X`.
+  reference position is `X`. For GPU runs, `motion` is evaluated on the device and must use the
+  real type of the semidiscretization (e.g. `Float32` constants on Apple GPUs).
 
 Logical coordinates of shared face nodes are computed so that both copies are bit-identical,
 which keeps the interface metrics single-valued. Set `wrap_seam[d] = true` for a periodic
@@ -93,13 +103,14 @@ airfoils): the node with reference position `X` moves to
 
 with `b = 1` for `r0 ≤ r1`, a quintic blend to `0` at `r2`, and `b = 0` beyond. `kinematics(t)`
 returns `(h, ḣ, θ, θ̇)` (θ positive nose up, in radians). It is evaluated once per right-hand-side
-evaluation, so it may use non-constant global parameters without slowing down the node loops.
+evaluation on the CPU, so it may use non-constant global parameters without slowing down the node
+loops (and it never runs on a GPU).
 """
-struct ALEBlendedRigidMotion{Kinematics}
+struct ALEBlendedRigidMotion{Kinematics, RealT <: Real}
     kinematics::Kinematics
-    pivot::SVector{2, Float64}
-    r1::Float64
-    r2::Float64
+    pivot::SVector{2, RealT}
+    r1::RealT
+    r2::RealT
 end
 function ALEBlendedRigidMotion(kinematics; pivot, r1, r2)
     return ALEBlendedRigidMotion(kinematics, SVector{2, Float64}(pivot[1], pivot[2]),
@@ -109,19 +120,22 @@ end
 # Motions are evaluated in two steps: `ale_motion_parameters(motion, t)` once per evaluation
 # (default: just `t`), then `ale_motion_node(motion, X, params)` at every node (default:
 # `motion(X, t)`). Plain functions `motion(X, t)` work; they should only use constants or
-# captured local variables to stay type-stable.
+# captured local variables to stay type-stable (and to be usable in GPU kernels).
 @inline ale_motion_parameters(motion, t) = t
 @inline ale_motion_node(motion, X, t) = motion(X, t)
 
-function ale_motion_parameters(motion::ALEBlendedRigidMotion, t)
+function ale_motion_parameters(motion::ALEBlendedRigidMotion{<:Any, RealT},
+                               t) where {RealT}
     h, hd, th, thd = motion.kinematics(t)
-    return (Float64(h), Float64(hd), Float64(th), Float64(thd))
+    return (RealT(h), RealT(hd), RealT(th), RealT(thd))
 end
 
 @inline function ale_motion_node(motion::ALEBlendedRigidMotion, X, params)
     h, hd, th, thd = params
     (; pivot, r1, r2) = motion
-    z = clamp((hypot(X[1] - pivot[1], X[2] - pivot[2]) - r1) / (r2 - r1), 0.0, 1.0)
+    RealT = typeof(r1)
+    z = clamp((hypot(X[1] - pivot[1], X[2] - pivot[2]) - r1) / (r2 - r1),
+              zero(RealT), one(RealT))
     bl = 1 - z^3 * (10 - 15 * z + 6 * z^2)
     a = -th * bl
     c, s = cos(a), sin(a)
@@ -131,6 +145,19 @@ end
     yc = pivot[2] + bl * h                    # rotation centre of the node's ring
     xdot = SVector(-om * (x[2] - yc), om * (x[1] - pivot[1]) + bl * hd)
     return x, xdot
+end
+
+# convert the parameters of a motion to the real type of the semidiscretization
+ale_convert_motion(motion, RealT) = motion
+function ale_convert_motion(motion::ALEBlendedRigidMotion, RealT)
+    return ALEBlendedRigidMotion(motion.kinematics, SVector{2, RealT}(motion.pivot),
+                                 RealT(motion.r1), RealT(motion.r2))
+end
+# the part of a motion needed at the nodes (passed to the kernels; drops the kinematics,
+# which are evaluated on the CPU)
+ale_kernel_motion(motion) = motion
+function ale_kernel_motion(motion::ALEBlendedRigidMotion)
+    return ALEBlendedRigidMotion(nothing, motion.pivot, motion.r1, motion.r2)
 end
 
 function Base.show(io::IO, mesh::ALEMesh2D)
@@ -175,7 +202,9 @@ struct BoundaryConditionALENoSlipWall end
 """
     SemidiscretizationALE(mesh::ALEMesh2D, equations::CompressibleEulerEquations2D,
                           initial_condition; boundary_conditions = (;),
-                          ecav = true, mu = nothing, prandtl = 0.72)
+                          ecav = true, mu = nothing, prandtl = 0.72,
+                          real_type = Float64, storage_type = Array,
+                          backend = :auto)
 
 Moving-mesh (ALE) weak-form LGL DGSEM with the local Lax-Friedrichs flux and the
 entropy-correction artificial viscosity (ECAV) extended to moving meshes. The state vector holds
@@ -184,10 +213,17 @@ entropy-correction artificial viscosity (ECAV) extended to moving meshes. The st
 `boundary_conditions` is a `NamedTuple` with entries `x_neg`, `x_pos`, `y_neg`, `y_pos` for the
 non-periodic directions. Passing a viscosity `mu` adds the compressible Navier-Stokes terms.
 
+GPUs: pass a GPU array type as `storage_type` (e.g. `CuArray`, or `MtlArray` with
+`real_type = Float32` on Apple GPUs); the state vector, the geometry and all work arrays then live
+on the device and the right-hand side runs as KernelAbstractions.jl kernels. Use a `tspan` of the
+same real type. `backend = :auto` picks `Threads.@threads` for `Array` storage and the
+KernelAbstractions.jl backend of the storage type otherwise; passing a backend (e.g.
+`KernelAbstractions.CPU()`) forces the kernels.
+
 See `examples/ale_2d_dgsem/` and the module notes at the top of this file.
 """
 struct SemidiscretizationALE{Mesh, Equations, Basis, InitialCondition, BoundaryConditions,
-                             Cache}
+                             Cache, Motion, Backend}
     mesh::Mesh
     equations::Equations
     basis::Basis
@@ -198,12 +234,15 @@ struct SemidiscretizationALE{Mesh, Equations, Basis, InitialCondition, BoundaryC
     mu::Float64
     prandtl::Float64
     cache::Cache
+    motion::Motion      # `mesh.motion` with parameters in the real type of the cache
+    backend::Backend    # `nothing` (`Threads.@threads`) or a KernelAbstractions.jl backend
 end
 
 function SemidiscretizationALE(mesh::ALEMesh2D, equations::CompressibleEulerEquations2D,
                                initial_condition; boundary_conditions = (;),
-                               ecav = true, mu = nothing, prandtl = 0.72)
-    Kx, Ky = mesh.cells_per_dimension
+                               ecav = true, mu = nothing, prandtl = 0.72,
+                               real_type = Float64, storage_type = Array,
+                               backend = :auto)
     for (dir, per) in enumerate(mesh.periodicity)
         names = dir == 1 ? (:x_neg, :x_pos) : (:y_neg, :y_pos)
         for name in names
@@ -212,22 +251,46 @@ function SemidiscretizationALE(mesh::ALEMesh2D, equations::CompressibleEulerEqua
             end
         end
     end
+    # equations in the real type of the semidiscretization (e.g. `Float32` on GPUs)
+    equations = similar(equations, real_type)
     basis = LobattoLegendreBasis(mesh.polydeg)
-    cache = create_cache_ale(mesh, basis)
+    cache = create_cache_ale(mesh, basis, real_type, storage_type)
+    if backend === :auto
+        backend = cache.u isa Array ? nothing : get_backend(cache.u)
+    end
     viscous = mu !== nothing
     return SemidiscretizationALE(mesh, equations, basis, initial_condition,
                                  boundary_conditions, ecav, viscous,
-                                 viscous ? Float64(mu) : 0.0, Float64(prandtl), cache)
+                                 viscous ? Float64(mu) : 0.0, Float64(prandtl), cache,
+                                 ale_convert_motion(mesh.motion, real_type), backend)
 end
 
 function Base.show(io::IO, semi::SemidiscretizationALE)
     print(io, "SemidiscretizationALE(", semi.mesh, ", ", semi.equations, ", ecav = ",
-          semi.ecav, ", viscous = ", semi.viscous, ")")
+          semi.ecav, ", viscous = ", semi.viscous, ", real_type = ", real(semi),
+          ", backend = ", semi.backend === nothing ? "threads" : semi.backend, ")")
 end
 
 nvariables_ale(semi::SemidiscretizationALE) = nvariables(semi.equations) + 1
+Base.real(semi::SemidiscretizationALE) = eltype(semi.cache.x)
 
-function create_cache_ale(mesh::ALEMesh2D, basis)
+# host <-> device copies (no copy for CPU arrays)
+ale_to_host(A::Array) = A
+ale_to_host(A::AbstractArray) = Array(A)
+ale_to_host(A::Tuple) = map(ale_to_host, A)
+ale_to_host(A::NamedTuple) = map(ale_to_host, A)
+ale_to_host(x) = x
+function ale_to_device(template, A::AbstractArray)
+    B = similar(template, eltype(A), size(A))
+    copyto!(B, A)
+    return B
+end
+
+# names of the cache entries that are not device arrays (not passed to the kernels)
+const ALE_HOST_ENTRIES = (:nodes_host, :weights_host, :diagnostics)
+ale_kernel_cache(cache) = Base.structdiff(cache, NamedTuple{ALE_HOST_ENTRIES})
+
+function create_cache_ale(mesh::ALEMesh2D, basis, RealT = Float64, storage_type = Array)
     Kx, Ky = mesh.cells_per_dimension
     N = mesh.polydeg
     n = N + 1
@@ -253,33 +316,39 @@ function create_cache_ale(mesh::ALEMesh2D, basis)
         X[2, i, j, a, b] = Xn[2]
     end
 
+    # device arrays of the real type `RealT`, initialized with zeros
+    template = storage_type{RealT}(undef, 0)
+    function dev(dims...)
+        A = similar(template, RealT, dims)
+        fill!(A, zero(RealT))
+        return A
+    end
+    host2dev(A) = ale_to_device(template, Array{RealT}(A))
+
     nv = 4
-    node_vec(m) = Array{Float64}(undef, m, n, n, Kx, Ky)
-    elem() = zeros(Float64, Kx, Ky)
-    cache = (; nodes, weights, D, Dhat, X,
+    node_vec(m) = dev(m, n, n, Kx, Ky)
+    elem() = dev(Kx, Ky)
+    face_vec(m) = (dev(m, n, Kx + 1, Ky), dev(m, n, Kx, Ky + 1))
+    face_sca() = (dev(n, Kx + 1, Ky), dev(n, Kx, Ky + 1))
+    cache = (; weights = host2dev(weights), D = host2dev(D), Dhat = host2dev(Dhat),
+             X = host2dev(X),
              x = node_vec(2), xdot = node_vec(2), Ja1 = node_vec(2), Ja2 = node_vec(2),
-             Jdot = Array{Float64}(undef, n, n, Kx, Ky),
+             Jdot = dev(n, n, Kx, Ky),
              u = node_vec(nv), v = node_vec(nv), g1 = node_vec(nv), g2 = node_vec(nv),
              R = node_vec(nv), Jth1 = node_vec(nv), Jth2 = node_vec(nv),
              Jns1 = node_vec(nv), Jns2 = node_vec(nv),
              st1 = node_vec(nv), st2 = node_vec(nv), ste1 = node_vec(nv),
              ste2 = node_vec(nv), visc = node_vec(nv),
              # faces: direction 1 has (Kx + 1) x Ky faces, direction 2 Kx x (Ky + 1)
-             gstar = (Array{Float64}(undef, nv, n, Kx + 1, Ky),
-                      Array{Float64}(undef, nv, n, Kx, Ky + 1)),
-             vstar = (Array{Float64}(undef, nv, n, Kx + 1, Ky),
-                      Array{Float64}(undef, nv, n, Kx, Ky + 1)),
-             normal = (Array{Float64}(undef, 2, n, Kx + 1, Ky),
-                       Array{Float64}(undef, 2, n, Kx, Ky + 1)),
-             phi_minus = (zeros(n, Kx + 1, Ky), zeros(n, Kx, Ky + 1)),  # Φ seen from the - element
-             phi_plus = (zeros(n, Kx + 1, Ky), zeros(n, Kx, Ky + 1)),   # Φ seen from the + element
-             abs_minus = (zeros(n, Kx + 1, Ky), zeros(n, Kx, Ky + 1)),
-             abs_plus = (zeros(n, Kx + 1, Ky), zeros(n, Kx, Ky + 1)),
-             face_production = (zeros(n, Kx + 1, Ky), zeros(n, Kx, Ky + 1)),
-             vwall = (Array{Float64}(undef, nv, n, Kx + 1, Ky),
-                      Array{Float64}(undef, nv, n, Kx, Ky + 1)),
-             sbnd = (zeros(nv, n, Kx + 1, Ky), zeros(nv, n, Kx, Ky + 1)),
+             gstar = face_vec(nv), vstar = face_vec(nv), normal = face_vec(2),
+             phi_minus = face_sca(),   # Φ seen from the - element
+             phi_plus = face_sca(),    # Φ seen from the + element
+             abs_minus = face_sca(), abs_plus = face_sca(), face_production = face_sca(),
+             vwall = face_vec(nv), sbnd = face_vec(nv),
              delta = elem(), scale = elem(), dissipation = elem(), eps = elem(),
+             lam_k = elem(), dtd_k = elem(),
+             # CPU-only entries (see `ALE_HOST_ENTRIES`)
+             nodes_host = nodes, weights_host = weights,
              diagnostics = Dict{Symbol, Any}())
     return cache
 end
@@ -293,6 +362,88 @@ end
 @inline ale_plus_element(f, K, periodic) = f <= K ? f : 0  # element on the + side of face f
 @inline ale_plus_face(a, K, periodic) = (periodic && a == K) ? 1 : a + 1
 
+# Loops over elements, face nodes and boundary nodes --------------------------------------
+#
+# `op` is a singleton selecting the method of `ale_element!(op, a, b, args...)`,
+# `ale_face_node!(op, l, f, o, args...)` or `ale_boundary_node!(op, l, o, args...)`.
+
+function ale_foreach_element!(::Nothing, op, Kx, Ky, args)
+    Threads.@threads :static for e in 1:(Kx * Ky)
+        a = (e - 1) % Kx + 1
+        b = (e - 1) ÷ Kx + 1
+        ale_element!(op, a, b, args...)
+    end
+    return nothing
+end
+
+function ale_foreach_element!(backend, op, Kx, Ky, args)
+    kernel! = ale_element_KAkernel!(backend)
+    kernel!(op, Kx, args, ndrange = Kx * Ky)
+    return nothing
+end
+
+@kernel function ale_element_KAkernel!(op, Kx, args)
+    e = @index(Global)
+    a = (e - 1) % Kx + 1
+    b = (e - 1) ÷ Kx + 1
+    ale_element!(op, a, b, args...)
+end
+
+# all nodes `l` of the faces `f` along direction `dir` in the row/column `o`
+function ale_foreach_face_node!(::Nothing, op, n, nf, Ko, args)
+    Threads.@threads :static for o in 1:Ko
+        for f in 1:nf, l in 1:n
+            ale_face_node!(op, l, f, o, args...)
+        end
+    end
+    return nothing
+end
+
+function ale_foreach_face_node!(backend, op, n, nf, Ko, args)
+    kernel! = ale_face_node_KAkernel!(backend)
+    kernel!(op, args, ndrange = (n, nf, Ko))
+    return nothing
+end
+
+@kernel function ale_face_node_KAkernel!(op, args)
+    l, f, o = @index(Global, NTuple)
+    ale_face_node!(op, l, f, o, args...)
+end
+
+# all nodes `l` of the boundary faces in the rows/columns `o` of one side of a direction
+function ale_foreach_boundary_node!(::Nothing, op, n, Ko, args)
+    Threads.@threads :static for o in 1:Ko
+        for l in 1:n
+            ale_boundary_node!(op, l, o, args...)
+        end
+    end
+    return nothing
+end
+
+function ale_foreach_boundary_node!(backend, op, n, Ko, args)
+    kernel! = ale_boundary_node_KAkernel!(backend)
+    kernel!(op, args, ndrange = (n, Ko))
+    return nothing
+end
+
+@kernel function ale_boundary_node_KAkernel!(op, args)
+    l, o = @index(Global, NTuple)
+    ale_boundary_node!(op, l, o, args...)
+end
+
+struct ALEOpGeometry end
+struct ALEOpVolume end
+struct ALEOpResidual end
+struct ALEOpGradient end
+struct ALEOpCoefficient end
+struct ALEOpViscousDivergence end
+struct ALEOpAssemble end
+struct ALEOpMaxDt end
+struct ALEOpSurfaceFlux end
+struct ALEOpLiftGradient end
+struct ALEOpLiftViscousFlux end
+struct ALEOpLiftNoSlipGradient end
+
 """
     compute_coefficients(t, semi::SemidiscretizationALE)
 
@@ -300,21 +451,24 @@ State vector `(Ju, J)` of the initial condition at time `t`, with `J` from the m
 """
 function compute_coefficients(t, semi::SemidiscretizationALE)
     (; mesh, equations, cache) = semi
-    update_geometry_ale!(cache, mesh, t)
+    update_geometry_ale!(semi, t)
     Kx, Ky = mesh.cells_per_dimension
     n = mesh.polydeg + 1
     nv = nvariables(equations)
-    u = zeros(Float64, nv + 1, n, n, Kx, Ky)
+    RealT = real(semi)
+    x = ale_to_host(cache.x)
+    D = ale_to_host(cache.D)
+    u = zeros(RealT, nv + 1, n, n, Kx, Ky)
     for b in 1:Ky, a in 1:Kx, j in 1:n, i in 1:n
-        Jg = jacobian_geometric_ale(cache, i, j, a, b)
-        x = SVector(cache.x[1, i, j, a, b], cache.x[2, i, j, a, b])
-        u0 = semi.initial_condition(x, t, equations)
+        Jg = jacobian_geometric_ale(D, x, i, j, a, b)
+        xn = SVector(x[1, i, j, a, b], x[2, i, j, a, b])
+        u0 = semi.initial_condition(xn, t, equations)
         for c in 1:nv
             u[c, i, j, a, b] = Jg * u0[c]
         end
         u[nv + 1, i, j, a, b] = Jg
     end
-    return vec(u)
+    return ale_to_device(cache.u, vec(u))
 end
 
 """
@@ -335,10 +489,9 @@ end
 
 # Geometry --------------------------------------------------------------------------------
 
-@inline function jacobian_geometric_ale(cache, i, j, a, b)
-    (; D, x) = cache
+@inline function jacobian_geometric_ale(D, x, i, j, a, b)
     n = size(D, 1)
-    xr = xs = yr = ys = 0.0
+    xr = xs = yr = ys = zero(eltype(x))
     for k in 1:n
         xr += D[i, k] * x[1, k, j, a, b]
         yr += D[i, k] * x[2, k, j, a, b]
@@ -349,50 +502,53 @@ end
 end
 
 # node positions, velocities, metric terms Ja¹, Ja² and the GCL rate at time t
-function update_geometry_ale!(cache, mesh::ALEMesh2D, t)
-    params = ale_motion_parameters(mesh.motion, t)
-    update_geometry_ale!(cache, mesh, mesh.motion, params)
+function update_geometry_ale!(semi::SemidiscretizationALE, t)
+    (; mesh, cache, motion) = semi
+    params = ale_motion_parameters(motion, real(semi)(t))
+    Kx, Ky = mesh.cells_per_dimension
+    ale_foreach_element!(semi.backend, ALEOpGeometry(), Kx, Ky,
+                         (ale_kernel_cache(cache), ale_kernel_motion(motion), params))
     return nothing
 end
 
-function update_geometry_ale!(cache, mesh::ALEMesh2D, motion, params)
+@inline function ale_element!(::ALEOpGeometry, a, b, cache, motion, params)
     (; X, x, xdot, Ja1, Ja2, Jdot, D) = cache
-    Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        @inbounds for j in 1:n, i in 1:n
-            xn, xd = ale_motion_node(motion, SVector(X[1, i, j, a, b], X[2, i, j, a, b]),
-                                     params)
-            x[1, i, j, a, b] = xn[1]
-            x[2, i, j, a, b] = xn[2]
-            xdot[1, i, j, a, b] = xd[1]
-            xdot[2, i, j, a, b] = xd[2]
+    n = size(D, 1)
+    RealT = eltype(x)
+    @inbounds for j in 1:n, i in 1:n
+        xn, xd = ale_motion_node(motion, SVector(X[1, i, j, a, b], X[2, i, j, a, b]),
+                                 params)
+        x[1, i, j, a, b] = xn[1]
+        x[2, i, j, a, b] = xn[2]
+        xdot[1, i, j, a, b] = xd[1]
+        xdot[2, i, j, a, b] = xd[2]
+    end
+    # D annihilates constants: differentiate coordinates relative to a node of the element, so
+    # that the round-off of the metric terms is relative to the element size, not to |x|
+    @inbounds x0 = x[1, 1, 1, a, b]
+    @inbounds y0 = x[2, 1, 1, a, b]
+    @inbounds for j in 1:n, i in 1:n
+        xr = xs = yr = ys = zero(RealT)
+        for k in 1:n
+            xr += D[i, k] * (x[1, k, j, a, b] - x0)
+            yr += D[i, k] * (x[2, k, j, a, b] - y0)
+            xs += D[j, k] * (x[1, i, k, a, b] - x0)
+            ys += D[j, k] * (x[2, i, k, a, b] - y0)
         end
-        @inbounds for j in 1:n, i in 1:n
-            xr = xs = yr = ys = 0.0
-            for k in 1:n
-                xr += D[i, k] * x[1, k, j, a, b]
-                yr += D[i, k] * x[2, k, j, a, b]
-                xs += D[j, k] * x[1, i, k, a, b]
-                ys += D[j, k] * x[2, i, k, a, b]
-            end
-            Ja1[1, i, j, a, b] = ys
-            Ja1[2, i, j, a, b] = -xs
-            Ja2[1, i, j, a, b] = -yr
-            Ja2[2, i, j, a, b] = xr
+        Ja1[1, i, j, a, b] = ys
+        Ja1[2, i, j, a, b] = -xs
+        Ja2[1, i, j, a, b] = -yr
+        Ja2[2, i, j, a, b] = xr
+    end
+    @inbounds for j in 1:n, i in 1:n
+        s = zero(RealT)
+        for k in 1:n
+            s += D[i, k] * (Ja1[1, k, j, a, b] * xdot[1, k, j, a, b] +
+                  Ja1[2, k, j, a, b] * xdot[2, k, j, a, b])
+            s += D[j, k] * (Ja2[1, i, k, a, b] * xdot[1, i, k, a, b] +
+                  Ja2[2, i, k, a, b] * xdot[2, i, k, a, b])
         end
-        @inbounds for j in 1:n, i in 1:n
-            s = 0.0
-            for k in 1:n
-                s += D[i, k] * (Ja1[1, k, j, a, b] * xdot[1, k, j, a, b] +
-                      Ja1[2, k, j, a, b] * xdot[2, k, j, a, b])
-                s += D[j, k] * (Ja2[1, i, k, a, b] * xdot[1, i, k, a, b] +
-                      Ja2[2, i, k, a, b] * xdot[2, i, k, a, b])
-            end
-            Jdot[i, j, a, b] = s
-        end
+        Jdot[i, j, a, b] = s
     end
     return nothing
 end
@@ -414,6 +570,14 @@ end
     k = side == 1 ? 1 : n
     return dir == 1 ? (k, l) : (l, k)
 end
+
+# relative threshold below which a negative cell entropy residual counts as round-off:
+# 1e-13 in double precision. In lower precision the round-off of δ_k / scale_k is about
+# eps(RealT) (measured for the density wave in single precision on 16² to 256² meshes: at most
+# 0.8 eps, independent of the mesh size since the metric terms are computed in element-local
+# coordinates), so 4 eps(RealT) is used.
+@inline ale_roundoff_tolerance(::Type{Float64}) = 1.0e-13
+@inline ale_roundoff_tolerance(::Type{RealT}) where {RealT} = 4 * eps(RealT)
 
 # ALE flux in the scaled normal direction n with normal mesh speed ν
 @inline function flux_ale(u, n, nu, equations::CompressibleEulerEquations2D)
@@ -497,6 +661,17 @@ end
                                     u, x, n, xd, t, equations)
     return mirror_state_ale(u, n, xd, equations)
 end
+# periodic directions have no boundary (never called, but compiled in the GPU kernels)
+@inline ale_boundary_ghost(::Nothing, u, x, n, xd, t, equations) = u
+
+# viscosity and heat conductivity in the real type of the semidiscretization
+function ale_viscous_parameters(semi::SemidiscretizationALE)
+    (; equations) = semi
+    RealT = real(semi)
+    mu = semi.mu
+    kappa = mu * equations.gamma * equations.inv_gamma_minus_one / semi.prandtl
+    return RealT(mu), RealT(kappa)
+end
 
 # Right-hand side ---------------------------------------------------------------------------
 
@@ -508,110 +683,121 @@ coefficients and the terms of the semi-discrete entropy budget are stored in
 `semi.cache.diagnostics`.
 """
 function rhs_ale!(du_ode, u_ode, semi::SemidiscretizationALE, t; record = false)
-    (; mesh, equations, cache) = semi
-    (; weights, D, Dhat, x, xdot, Ja1, Ja2, Jdot, u, v, g1, g2, R) = cache
+    (; mesh, equations, cache, backend) = semi
     Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    nv = nvariables(equations)
     q = wrap_array_ale(u_ode, semi)
     dq = wrap_array_ale(du_ode, semi)
-    w = weights
+    kc = ale_kernel_cache(cache)
 
-    update_geometry_ale!(cache, mesh, t)
+    update_geometry_ale!(semi, t)
 
     # ---- nodal states, entropy variables and contravariant ALE fluxes; weak-form volume term
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        @inbounds for j in 1:n, i in 1:n
-            J = q[nv + 1, i, j, a, b]
-            un = SVector(q[1, i, j, a, b], q[2, i, j, a, b], q[3, i, j, a, b],
-                         q[4, i, j, a, b]) / J
-            ale_set!(u, un, i, j, a, b)
-            ale_set!(v, cons2entropy(un, equations), i, j, a, b)
-            xd = ale_get2(xdot, i, j, a, b)
-            n1 = ale_get2(Ja1, i, j, a, b)
-            n2 = ale_get2(Ja2, i, j, a, b)
-            ale_set!(g1, flux_ale(un, n1, dot(n1, xd), equations), i, j, a, b)
-            ale_set!(g2, flux_ale(un, n2, dot(n2, xd), equations), i, j, a, b)
-        end
-        @inbounds for j in 1:n, i in 1:n
-            r = zero(SVector{4, Float64})
-            for k in 1:n
-                r = r + Dhat[i, k] * ale_get(g1, k, j, a, b) +
-                    Dhat[j, k] * ale_get(g2, i, k, a, b)
-            end
-            ale_set!(R, r, i, j, a, b)
-        end
-    end
+    ale_foreach_element!(backend, ALEOpVolume(), Kx, Ky, (kc, q, equations))
 
     # ---- surface fluxes (LLF in ALE form), face entropy fluxes Φ, face production
     for dir in 1:2
-        surface_fluxes_ale!(cache, semi, dir, t)
+        surface_fluxes_ale!(semi, dir, t)
     end
 
     # ---- cell entropy residual δ_k and its round-off scale
-    (; delta, scale) = cache
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        d = 0.0
-        s = 0.0
-        @inbounds for j in 1:n, i in 1:n
-            vn = ale_get(v, i, j, a, b)
-            rn = ale_get(R, i, j, a, b)
-            un = ale_get(u, i, j, a, b)
-            phi = entropy_potential_phi_ale(un, equations)
-            J = q[nv + 1, i, j, a, b]
-            d -= w[i] * w[j] * (dot(vn, rn) - phi * Jdot[i, j, a, b])
-            s += w[i] * w[j] * (sum(abs.(vn .* rn)) + abs(phi * Jdot[i, j, a, b]) +
-                  J * abs(entropy_math(un, equations)))
-        end
-        # faces: direction 1 (- face index a, + face index plus_face), direction 2 likewise
-        for dir in 1:2
-            K, idx = dir == 1 ? (Kx, a) : (Ky, b)
-            per = mesh.periodicity[dir]
-            fm = idx
-            fp = ale_plus_face(idx, K, per)
-            for l in 1:n
-                if dir == 1
-                    d += w[l] * cache.phi_plus[1][l, fm, b] -
-                         w[l] * cache.phi_minus[1][l, fp, b]
-                    s += w[l] * (cache.abs_plus[1][l, fm, b] + cache.abs_minus[1][l, fp, b])
-                else
-                    d += w[l] * cache.phi_plus[2][l, a, fm] -
-                         w[l] * cache.phi_minus[2][l, a, fp]
-                    s += w[l] * (cache.abs_plus[2][l, a, fm] + cache.abs_minus[2][l, a, fp])
-                end
-            end
-        end
-        delta[a, b] = d
-        scale[a, b] = s
-    end
+    ale_foreach_element!(backend, ALEOpResidual(), Kx, Ky,
+                         (kc, q, equations, mesh.periodicity, Kx, Ky))
 
     need_gradient = semi.ecav || semi.viscous || record
     if need_gradient
-        viscous_terms_ale!(cache, semi, q, t, record)
+        viscous_terms_ale!(semi, q)
     else
         fill!(cache.visc, 0)
         fill!(cache.eps, 0)
     end
 
     # ---- assemble
-    (; visc) = cache
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        @inbounds for j in 1:n, i in 1:n
-            for c in 1:nv
-                dq[c, i, j, a, b] = R[c, i, j, a, b] + visc[c, i, j, a, b]
-            end
-            dq[nv + 1, i, j, a, b] = Jdot[i, j, a, b]
-        end
-    end
+    ale_foreach_element!(backend, ALEOpAssemble(), Kx, Ky, (kc, dq))
 
     if record
-        record_budget_ale!(cache, semi, q, dq)
+        record_budget_ale!(semi, q, dq)
+    end
+    return nothing
+end
+
+@inline function ale_element!(::ALEOpVolume, a, b, cache, q, equations)
+    (; Dhat, xdot, Ja1, Ja2, u, v, g1, g2, R) = cache
+    n = size(Dhat, 1)
+    nv = 4
+    @inbounds for j in 1:n, i in 1:n
+        J = q[nv + 1, i, j, a, b]
+        un = SVector(q[1, i, j, a, b], q[2, i, j, a, b], q[3, i, j, a, b],
+                     q[4, i, j, a, b]) / J
+        ale_set!(u, un, i, j, a, b)
+        ale_set!(v, cons2entropy(un, equations), i, j, a, b)
+        xd = ale_get2(xdot, i, j, a, b)
+        n1 = ale_get2(Ja1, i, j, a, b)
+        n2 = ale_get2(Ja2, i, j, a, b)
+        ale_set!(g1, flux_ale(un, n1, dot(n1, xd), equations), i, j, a, b)
+        ale_set!(g2, flux_ale(un, n2, dot(n2, xd), equations), i, j, a, b)
+    end
+    @inbounds for j in 1:n, i in 1:n
+        r = zero(SVector{4, eltype(R)})
+        for k in 1:n
+            r = r + Dhat[i, k] * ale_get(g1, k, j, a, b) +
+                Dhat[j, k] * ale_get(g2, i, k, a, b)
+        end
+        ale_set!(R, r, i, j, a, b)
+    end
+    return nothing
+end
+
+@inline function ale_element!(::ALEOpResidual, a, b, cache, q, equations, periodicity,
+                              Kx, Ky)
+    (; weights, v, R, u, Jdot, delta, scale, phi_plus, phi_minus, abs_plus,
+    abs_minus) = cache
+    w = weights
+    n = length(w)
+    nv = 4
+    d = zero(eltype(delta))
+    s = zero(eltype(delta))
+    @inbounds for j in 1:n, i in 1:n
+        vn = ale_get(v, i, j, a, b)
+        rn = ale_get(R, i, j, a, b)
+        un = ale_get(u, i, j, a, b)
+        phi = entropy_potential_phi_ale(un, equations)
+        J = q[nv + 1, i, j, a, b]
+        d -= w[i] * w[j] * (dot(vn, rn) - phi * Jdot[i, j, a, b])
+        s += w[i] * w[j] * (sum(abs.(vn .* rn)) + abs(phi * Jdot[i, j, a, b]) +
+              J * abs(entropy_math(un, equations)))
+    end
+    # faces: direction 1 (- face index a, + face index plus_face), direction 2 likewise
+    @inbounds for dir in 1:2
+        K, idx = dir == 1 ? (Kx, a) : (Ky, b)
+        per = periodicity[dir]
+        fm = idx
+        fp = ale_plus_face(idx, K, per)
+        for l in 1:n
+            if dir == 1
+                d += w[l] * phi_plus[1][l, fm, b] -
+                     w[l] * phi_minus[1][l, fp, b]
+                s += w[l] * (abs_plus[1][l, fm, b] + abs_minus[1][l, fp, b])
+            else
+                d += w[l] * phi_plus[2][l, a, fm] -
+                     w[l] * phi_minus[2][l, a, fp]
+                s += w[l] * (abs_plus[2][l, a, fm] + abs_minus[2][l, a, fp])
+            end
+        end
+    end
+    @inbounds delta[a, b] = d
+    @inbounds scale[a, b] = s
+    return nothing
+end
+
+@inline function ale_element!(::ALEOpAssemble, a, b, cache, dq)
+    (; R, visc, Jdot) = cache
+    n = size(Jdot, 1)
+    nv = 4
+    @inbounds for j in 1:n, i in 1:n
+        for c in 1:nv
+            dq[c, i, j, a, b] = R[c, i, j, a, b] + visc[c, i, j, a, b]
+        end
+        dq[nv + 1, i, j, a, b] = Jdot[i, j, a, b]
     end
     return nothing
 end
@@ -624,120 +810,119 @@ function ale_direction_bcs(semi, dir)
     return bcs[ale_boundary_name(dir, 1)], bcs[ale_boundary_name(dir, 2)]
 end
 
-function surface_fluxes_ale!(cache, semi, dir, t)
+# geometry of the faces along direction `dir`: (K, Ko, periodic, number of faces)
+function ale_direction_sizes(mesh, dir)
+    Kx, Ky = mesh.cells_per_dimension
+    per = mesh.periodicity[dir]
+    K, Ko = dir == 1 ? (Kx, Ky) : (Ky, Kx)
+    return K, Ko, per, ale_nfaces(K, per)
+end
+
+function surface_fluxes_ale!(semi, dir, t)
+    (; mesh, equations, cache) = semi
     bcm, bcp = ale_direction_bcs(semi, dir)
-    surface_fluxes_ale_kernel!(cache, semi, dir, t, bcm, bcp)
+    K, Ko, per, nf = ale_direction_sizes(mesh, dir)
+    n = mesh.polydeg + 1
+    c = cache
+    face = (; gstar = c.gstar[dir], vstar = c.vstar[dir], normal = c.normal[dir],
+            phi_minus = c.phi_minus[dir], phi_plus = c.phi_plus[dir],
+            abs_minus = c.abs_minus[dir], abs_plus = c.abs_plus[dir],
+            fprod = c.face_production[dir], Ja = dir == 1 ? c.Ja1 : c.Ja2)
+    ale_foreach_face_node!(semi.backend, ALEOpSurfaceFlux(), n, nf, Ko,
+                           (ale_kernel_cache(cache), face, dir, K, per, equations,
+                            real(semi)(t), bcm, bcp))
     return nothing
 end
 
-function surface_fluxes_ale_kernel!(cache, semi, dir, t, bcm, bcp)
-    (; mesh, equations, boundary_conditions) = semi
-    (; weights, x, xdot, Ja1, Ja2, u, v, R) = cache
+@inline function ale_face_node!(::ALEOpSurfaceFlux, l, f, o, cache, face, dir, K, per,
+                                equations, t, bcm, bcp)
+    (; weights, x, xdot, u, v, R) = cache
+    (; gstar, vstar, normal, phi_minus, phi_plus, abs_minus, abs_plus, fprod, Ja) = face
     w = weights
-    Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    per = mesh.periodicity[dir]
-    K, Ko = dir == 1 ? (Kx, Ky) : (Ky, Kx)
-    Ja = dir == 1 ? Ja1 : Ja2
-    gstar = cache.gstar[dir]
-    vstar = cache.vstar[dir]
-    normal = cache.normal[dir]
-    phi_minus, phi_plus = cache.phi_minus[dir], cache.phi_plus[dir]
-    abs_minus, abs_plus = cache.abs_minus[dir], cache.abs_plus[dir]
-    fprod = cache.face_production[dir]
-    nf = ale_nfaces(K, per)
+    n = length(w)
+    em = ale_minus_element(f, K, per)
+    ep = ale_plus_element(f, K, per)
+    # (a, b) and trace node (i, j) of the - and + elements
+    am, bm = dir == 1 ? (em, o) : (o, em)
+    im, jm = ale_trace_index(dir, 2, l, n)
+    ap, bp = dir == 1 ? (ep, o) : (o, ep)
+    ip, jp = ale_trace_index(dir, 1, l, n)
+    fa, fb = dir == 1 ? (f, o) : (o, f)
+    @inbounds begin
+        # normal and mesh velocity from the - element (from the + element at a - boundary)
+        if em > 0
+            nrm = ale_get2(Ja, im, jm, am, bm)
+            xd = ale_get2(xdot, im, jm, am, bm)
+            xf = ale_get2(x, im, jm, am, bm)
+        else
+            nrm = ale_get2(Ja, ip, jp, ap, bp)
+            xd = ale_get2(xdot, ip, jp, ap, bp)
+            xf = ale_get2(x, ip, jp, ap, bp)
+        end
+        nu = dot(nrm, xd)
+        normal[1, l, fa, fb] = nrm[1]
+        normal[2, l, fa, fb] = nrm[2]
 
-    Threads.@threads :static for o in 1:Ko
-        @inbounds for f in 1:nf, l in 1:n
-            em = ale_minus_element(f, K, per)
-            ep = ale_plus_element(f, K, per)
-            # (a, b) and trace node (i, j) of the - and + elements
-            if em > 0
-                am, bm = dir == 1 ? (em, o) : (o, em)
-                im, jm = ale_trace_index(dir, 2, l, n)
+        if em > 0 && ep > 0                    # interior face
+            uL = ale_get(u, im, jm, am, bm)
+            uR = ale_get(u, ip, jp, ap, bp)
+            gs = flux_lax_friedrichs_ale(uL, uR, nrm, nu, equations)
+            vL = ale_get(v, im, jm, am, bm)
+            vR = ale_get(v, ip, jp, ap, bp)
+            psiL = entropy_potential_psi_ale(uL, equations)
+            psiR = entropy_potential_psi_ale(uR, equations)
+            phL = entropy_potential_phi_ale(uL, equations)
+            phR = entropy_potential_phi_ale(uR, equations)
+            phi_minus[l, fa, fb] = dot(vL, gs) - dot(psiL, nrm) + nu * phL
+            phi_plus[l, fa, fb] = dot(vR, gs) - dot(psiR, nrm) + nu * phR
+            abs_minus[l, fa, fb] = sum(abs.(vL .* gs)) + abs(dot(psiL, nrm)) +
+                                   abs(nu * phL)
+            abs_plus[l, fa, fb] = sum(abs.(vR .* gs)) + abs(dot(psiR, nrm)) +
+                                  abs(nu * phR)
+            fprod[l, fa, fb] = dot(vR - vL, gs) - dot(psiR - psiL, nrm) +
+                               nu * (phR - phL)
+            vs = 0.5f0 * (vL + vR)
+            for c in 1:4
+                gstar[c, l, fa, fb] = gs[c]
+                vstar[c, l, fa, fb] = vs[c]
+                R[c, im, jm, am, bm] -= gs[c] / w[n]
+                R[c, ip, jp, ap, bp] += gs[c] / w[1]
             end
-            if ep > 0
-                ap, bp = dir == 1 ? (ep, o) : (o, ep)
-                ip, jp = ale_trace_index(dir, 1, l, n)
+        elseif ep > 0                           # - boundary: the + element is inside
+            uR = ale_get(u, ip, jp, ap, bp)
+            ghost = ale_boundary_ghost(bcm, uR, xf, nrm, xd, t, equations)
+            gs = flux_lax_friedrichs_ale(ghost, uR, nrm, nu, equations)
+            vR = ale_get(v, ip, jp, ap, bp)
+            psiR = entropy_potential_psi_ale(uR, equations)
+            phR = entropy_potential_phi_ale(uR, equations)
+            phi_minus[l, fa, fb] = 0
+            abs_minus[l, fa, fb] = 0
+            phi_plus[l, fa, fb] = dot(vR, gs) - dot(psiR, nrm) + nu * phR
+            abs_plus[l, fa, fb] = sum(abs.(vR .* gs)) + abs(dot(psiR, nrm)) +
+                                  abs(nu * phR)
+            fprod[l, fa, fb] = 0
+            for c in 1:4
+                gstar[c, l, fa, fb] = gs[c]
+                vstar[c, l, fa, fb] = vR[c]
+                R[c, ip, jp, ap, bp] += gs[c] / w[1]
             end
-            fa, fb = dir == 1 ? (f, o) : (o, f)
-            # normal and mesh velocity from the - element (from the + element at a - boundary)
-            if em > 0
-                nrm = ale_get2(Ja, im, jm, am, bm)
-                xd = ale_get2(xdot, im, jm, am, bm)
-                xf = ale_get2(x, im, jm, am, bm)
-            else
-                nrm = ale_get2(Ja, ip, jp, ap, bp)
-                xd = ale_get2(xdot, ip, jp, ap, bp)
-                xf = ale_get2(x, ip, jp, ap, bp)
-            end
-            nu = dot(nrm, xd)
-            normal[1, l, fa, fb] = nrm[1]
-            normal[2, l, fa, fb] = nrm[2]
-
-            if em > 0 && ep > 0                    # interior face
-                uL = ale_get(u, im, jm, am, bm)
-                uR = ale_get(u, ip, jp, ap, bp)
-                gs = flux_lax_friedrichs_ale(uL, uR, nrm, nu, equations)
-                vL = ale_get(v, im, jm, am, bm)
-                vR = ale_get(v, ip, jp, ap, bp)
-                psiL = entropy_potential_psi_ale(uL, equations)
-                psiR = entropy_potential_psi_ale(uR, equations)
-                phL = entropy_potential_phi_ale(uL, equations)
-                phR = entropy_potential_phi_ale(uR, equations)
-                phi_minus[l, fa, fb] = dot(vL, gs) - dot(psiL, nrm) + nu * phL
-                phi_plus[l, fa, fb] = dot(vR, gs) - dot(psiR, nrm) + nu * phR
-                abs_minus[l, fa, fb] = sum(abs.(vL .* gs)) + abs(dot(psiL, nrm)) +
-                                       abs(nu * phL)
-                abs_plus[l, fa, fb] = sum(abs.(vR .* gs)) + abs(dot(psiR, nrm)) +
-                                      abs(nu * phR)
-                fprod[l, fa, fb] = dot(vR - vL, gs) - dot(psiR - psiL, nrm) +
-                                   nu * (phR - phL)
-                vs = 0.5f0 * (vL + vR)
-                for c in 1:4
-                    gstar[c, l, fa, fb] = gs[c]
-                    vstar[c, l, fa, fb] = vs[c]
-                    R[c, im, jm, am, bm] -= gs[c] / w[n]
-                    R[c, ip, jp, ap, bp] += gs[c] / w[1]
-                end
-            elseif ep > 0                           # - boundary: the + element is inside
-                bc = bcm
-                uR = ale_get(u, ip, jp, ap, bp)
-                ghost = ale_boundary_ghost(bc, uR, xf, nrm, xd, t, equations)
-                gs = flux_lax_friedrichs_ale(ghost, uR, nrm, nu, equations)
-                vR = ale_get(v, ip, jp, ap, bp)
-                psiR = entropy_potential_psi_ale(uR, equations)
-                phR = entropy_potential_phi_ale(uR, equations)
-                phi_minus[l, fa, fb] = 0
-                abs_minus[l, fa, fb] = 0
-                phi_plus[l, fa, fb] = dot(vR, gs) - dot(psiR, nrm) + nu * phR
-                abs_plus[l, fa, fb] = sum(abs.(vR .* gs)) + abs(dot(psiR, nrm)) +
-                                      abs(nu * phR)
-                fprod[l, fa, fb] = 0
-                for c in 1:4
-                    gstar[c, l, fa, fb] = gs[c]
-                    vstar[c, l, fa, fb] = vR[c]
-                    R[c, ip, jp, ap, bp] += gs[c] / w[1]
-                end
-            else                                    # + boundary: the - element is inside
-                bc = bcp
-                uL = ale_get(u, im, jm, am, bm)
-                ghost = ale_boundary_ghost(bc, uL, xf, nrm, xd, t, equations)
-                gs = flux_lax_friedrichs_ale(uL, ghost, nrm, nu, equations)
-                vL = ale_get(v, im, jm, am, bm)
-                psiL = entropy_potential_psi_ale(uL, equations)
-                phL = entropy_potential_phi_ale(uL, equations)
-                phi_minus[l, fa, fb] = dot(vL, gs) - dot(psiL, nrm) + nu * phL
-                abs_minus[l, fa, fb] = sum(abs.(vL .* gs)) + abs(dot(psiL, nrm)) +
-                                       abs(nu * phL)
-                phi_plus[l, fa, fb] = 0
-                abs_plus[l, fa, fb] = 0
-                fprod[l, fa, fb] = 0
-                for c in 1:4
-                    gstar[c, l, fa, fb] = gs[c]
-                    vstar[c, l, fa, fb] = vL[c]
-                    R[c, im, jm, am, bm] -= gs[c] / w[n]
-                end
+        else                                    # + boundary: the - element is inside
+            uL = ale_get(u, im, jm, am, bm)
+            ghost = ale_boundary_ghost(bcp, uL, xf, nrm, xd, t, equations)
+            gs = flux_lax_friedrichs_ale(uL, ghost, nrm, nu, equations)
+            vL = ale_get(v, im, jm, am, bm)
+            psiL = entropy_potential_psi_ale(uL, equations)
+            phL = entropy_potential_phi_ale(uL, equations)
+            phi_minus[l, fa, fb] = dot(vL, gs) - dot(psiL, nrm) + nu * phL
+            abs_minus[l, fa, fb] = sum(abs.(vL .* gs)) + abs(dot(psiL, nrm)) +
+                                   abs(nu * phL)
+            phi_plus[l, fa, fb] = 0
+            abs_plus[l, fa, fb] = 0
+            fprod[l, fa, fb] = 0
+            for c in 1:4
+                gstar[c, l, fa, fb] = gs[c]
+                vstar[c, l, fa, fb] = vL[c]
+                R[c, im, jm, am, bm] -= gs[c] / w[n]
             end
         end
     end
@@ -745,227 +930,259 @@ function surface_fluxes_ale_kernel!(cache, semi, dir, t, bcm, bcp)
 end
 
 # BR1 gradient of v, ECAV coefficient, ECAV (+ Navier-Stokes) viscous term
-function viscous_terms_ale!(cache, semi, q, t, record)
-    (; mesh, equations, boundary_conditions) = semi
-    (; weights, D, xdot, Ja1, Ja2, u, v, Jth1, Jth2, Jns1, Jns2, st1, st2, ste1, ste2,
-    visc, delta, scale, dissipation, eps) = cache
-    w = weights
+function viscous_terms_ale!(semi, q)
+    (; mesh, equations, cache, backend) = semi
     Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    nv = nvariables(equations)
+    kc = ale_kernel_cache(cache)
     viscous = semi.viscous
-    mu = semi.mu
-    kappa = mu * equations.gamma * equations.inv_gamma_minus_one / semi.prandtl
+    mu, kappa = ale_viscous_parameters(semi)
+    tol = ale_roundoff_tolerance(real(semi))
 
     # ---- J θ = Σ_i Jaⁱ D_i v (strong derivative), then lift (v* - v) n at interior faces
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        @inbounds for j in 1:n, i in 1:n
-            dvr = zero(SVector{4, Float64})
-            dvs = zero(SVector{4, Float64})
-            for k in 1:n
-                dvr = dvr + D[i, k] * ale_get(v, k, j, a, b)
-                dvs = dvs + D[j, k] * ale_get(v, i, k, a, b)
-            end
-            ale_set!(Jth1, Ja1[1, i, j, a, b] * dvr + Ja2[1, i, j, a, b] * dvs, i, j, a, b)
-            ale_set!(Jth2, Ja1[2, i, j, a, b] * dvr + Ja2[2, i, j, a, b] * dvs, i, j, a, b)
-        end
-    end
+    ale_foreach_element!(backend, ALEOpGradient(), Kx, Ky, (kc,))
     for dir in 1:2
-        lift_gradient_ale!(cache, semi, dir)
+        lift_gradient_ale!(semi, dir)
     end
     # Navier-Stokes gradient: the same, plus the lifting to the no-slip state at no-slip walls
     if viscous
-        copyto!(Jns1, Jth1)
-        copyto!(Jns2, Jth2)
+        copyto!(cache.Jns1, cache.Jth1)
+        copyto!(cache.Jns2, cache.Jth2)
         for dir in 1:2
-            lift_noslip_gradient_ale!(cache, semi, dir)
+            lift_noslip_gradient_ale!(semi, dir)
         end
     end
 
     # ---- dissipation D_k, ECAV coefficient, nodal viscous fluxes (contravariant)
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        dk = 0.0
-        @inbounds for j in 1:n, i in 1:n
-            J = q[nv + 1, i, j, a, b]
-            un = ale_get(u, i, j, a, b)
-            K = dudv_ale(un, equations)
-            th1 = ale_get(Jth1, i, j, a, b) / J
-            th2 = ale_get(Jth2, i, j, a, b) / J
-            dk += w[i] * w[j] * J * (dot(th1, K * th1) + dot(th2, K * th2))
-        end
-        dissipation[a, b] = dk
-        need = -delta[a, b] > 1e-13 * scale[a, b] ? -delta[a, b] : 0.0
-        epsk = dk > 1e-300 ? need / dk : 0.0
-        eps[a, b] = semi.ecav ? epsk : 0.0
-        @inbounds for j in 1:n, i in 1:n
-            J = q[nv + 1, i, j, a, b]
-            un = ale_get(u, i, j, a, b)
-            K = dudv_ale(un, equations)
-            sx = eps[a, b] * (K * (ale_get(Jth1, i, j, a, b) / J))
-            sy = eps[a, b] * (K * (ale_get(Jth2, i, j, a, b) / J))
-            n1 = ale_get2(Ja1, i, j, a, b)
-            n2 = ale_get2(Ja2, i, j, a, b)
-            ale_set!(ste1, n1[1] * sx + n1[2] * sy, i, j, a, b)
-            ale_set!(ste2, n2[1] * sx + n2[2] * sy, i, j, a, b)
-            if viscous
-                gx = K * (ale_get(Jns1, i, j, a, b) / J)
-                gy = K * (ale_get(Jns2, i, j, a, b) / J)
-                Fx, Fy = navier_stokes_flux_ale(un, gx, gy, mu, kappa, equations)
-                sx = sx + Fx
-                sy = sy + Fy
-            end
-            ale_set!(st1, n1[1] * sx + n1[2] * sy, i, j, a, b)
-            ale_set!(st2, n2[1] * sx + n2[2] * sy, i, j, a, b)
-        end
-    end
+    ale_foreach_element!(backend, ALEOpCoefficient(), Kx, Ky,
+                         (kc, q, equations, semi.ecav, viscous, mu, kappa, tol))
 
     # ---- divergence of the viscous flux (strong form) plus lifting of (σ* - σ)⋅n
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        @inbounds for j in 1:n, i in 1:n
-            r = zero(SVector{4, Float64})
-            for k in 1:n
-                r = r + D[i, k] * ale_get(st1, k, j, a, b) + D[j, k] * ale_get(st2, i, k, a, b)
-            end
-            ale_set!(visc, r, i, j, a, b)
-        end
-    end
+    ale_foreach_element!(backend, ALEOpViscousDivergence(), Kx, Ky, (kc,))
     for dir in 1:2
-        lift_viscous_flux_ale!(cache, semi, dir)
+        lift_viscous_flux_ale!(semi, dir)
     end
     return nothing
 end
 
-function lift_gradient_ale!(cache, semi, dir)
-    (; mesh) = semi
+@inline function ale_element!(::ALEOpGradient, a, b, cache)
+    (; D, v, Ja1, Ja2, Jth1, Jth2) = cache
+    n = size(D, 1)
+    @inbounds for j in 1:n, i in 1:n
+        dvr = zero(SVector{4, eltype(v)})
+        dvs = zero(SVector{4, eltype(v)})
+        for k in 1:n
+            dvr = dvr + D[i, k] * ale_get(v, k, j, a, b)
+            dvs = dvs + D[j, k] * ale_get(v, i, k, a, b)
+        end
+        ale_set!(Jth1, Ja1[1, i, j, a, b] * dvr + Ja2[1, i, j, a, b] * dvs, i, j, a, b)
+        ale_set!(Jth2, Ja1[2, i, j, a, b] * dvr + Ja2[2, i, j, a, b] * dvs, i, j, a, b)
+    end
+    return nothing
+end
+
+@inline function ale_element!(::ALEOpCoefficient, a, b, cache, q, equations, ecav,
+                              viscous, mu, kappa, tol)
+    (; weights, Ja1, Ja2, u, Jth1, Jth2, Jns1, Jns2, st1, st2, ste1, ste2,
+    delta, scale, dissipation, eps) = cache
+    w = weights
+    n = length(w)
+    nv = 4
+    RealT = eltype(eps)
+    dk = zero(RealT)
+    @inbounds for j in 1:n, i in 1:n
+        J = q[nv + 1, i, j, a, b]
+        un = ale_get(u, i, j, a, b)
+        K = dudv_ale(un, equations)
+        th1 = ale_get(Jth1, i, j, a, b) / J
+        th2 = ale_get(Jth2, i, j, a, b) / J
+        dk += w[i] * w[j] * J * (dot(th1, K * th1) + dot(th2, K * th2))
+    end
+    @inbounds begin
+        dissipation[a, b] = dk
+        need = -delta[a, b] > tol * scale[a, b] ? -delta[a, b] : zero(RealT)
+    end
+    epsk = dk > floatmin(RealT) ? need / dk : zero(RealT)
+    ek = ecav ? epsk : zero(RealT)
+    @inbounds eps[a, b] = ek
+    @inbounds for j in 1:n, i in 1:n
+        J = q[nv + 1, i, j, a, b]
+        un = ale_get(u, i, j, a, b)
+        K = dudv_ale(un, equations)
+        sx = ek * (K * (ale_get(Jth1, i, j, a, b) / J))
+        sy = ek * (K * (ale_get(Jth2, i, j, a, b) / J))
+        n1 = ale_get2(Ja1, i, j, a, b)
+        n2 = ale_get2(Ja2, i, j, a, b)
+        ale_set!(ste1, n1[1] * sx + n1[2] * sy, i, j, a, b)
+        ale_set!(ste2, n2[1] * sx + n2[2] * sy, i, j, a, b)
+        if viscous
+            gx = K * (ale_get(Jns1, i, j, a, b) / J)
+            gy = K * (ale_get(Jns2, i, j, a, b) / J)
+            Fx, Fy = navier_stokes_flux_ale(un, gx, gy, mu, kappa, equations)
+            sx = sx + Fx
+            sy = sy + Fy
+        end
+        ale_set!(st1, n1[1] * sx + n1[2] * sy, i, j, a, b)
+        ale_set!(st2, n2[1] * sx + n2[2] * sy, i, j, a, b)
+    end
+    return nothing
+end
+
+@inline function ale_element!(::ALEOpViscousDivergence, a, b, cache)
+    (; D, st1, st2, visc) = cache
+    n = size(D, 1)
+    @inbounds for j in 1:n, i in 1:n
+        r = zero(SVector{4, eltype(visc)})
+        for k in 1:n
+            r = r + D[i, k] * ale_get(st1, k, j, a, b) + D[j, k] * ale_get(st2, i, k, a, b)
+        end
+        ale_set!(visc, r, i, j, a, b)
+    end
+    return nothing
+end
+
+function lift_gradient_ale!(semi, dir)
+    (; mesh, cache) = semi
+    K, Ko, per, nf = ale_direction_sizes(mesh, dir)
+    n = mesh.polydeg + 1
+    ale_foreach_face_node!(semi.backend, ALEOpLiftGradient(), n, nf, Ko,
+                           (ale_kernel_cache(cache), cache.vstar[dir], cache.normal[dir],
+                            dir, K, per))
+    return nothing
+end
+
+@inline function ale_face_node!(::ALEOpLiftGradient, l, f, o, cache, vstar, normal, dir,
+                                K, per)
     (; weights, v, Jth1, Jth2) = cache
     w = weights
-    Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    per = mesh.periodicity[dir]
-    K, Ko = dir == 1 ? (Kx, Ky) : (Ky, Kx)
-    vstar, normal = cache.vstar[dir], cache.normal[dir]
-    nf = ale_nfaces(K, per)
-    Threads.@threads :static for o in 1:Ko
-        @inbounds for f in 1:nf, l in 1:n
-            em = ale_minus_element(f, K, per)
-            ep = ale_plus_element(f, K, per)
-            (em > 0 && ep > 0) || continue          # v* = v at domain boundaries
-            fa, fb = dir == 1 ? (f, o) : (o, f)
-            am, bm = dir == 1 ? (em, o) : (o, em)
-            ap, bp = dir == 1 ? (ep, o) : (o, ep)
-            im, jm = ale_trace_index(dir, 2, l, n)
-            ip, jp = ale_trace_index(dir, 1, l, n)
-            nrm = SVector(normal[1, l, fa, fb], normal[2, l, fa, fb])
-            for c in 1:4
-                vs = vstar[c, l, fa, fb]
-                dm = (vs - v[c, im, jm, am, bm]) / w[n]
-                dp = (vs - v[c, ip, jp, ap, bp]) / w[1]
-                Jth1[c, im, jm, am, bm] += dm * nrm[1]
-                Jth2[c, im, jm, am, bm] += dm * nrm[2]
-                Jth1[c, ip, jp, ap, bp] -= dp * nrm[1]
-                Jth2[c, ip, jp, ap, bp] -= dp * nrm[2]
-            end
+    n = length(w)
+    em = ale_minus_element(f, K, per)
+    ep = ale_plus_element(f, K, per)
+    (em > 0 && ep > 0) || return nothing       # v* = v at domain boundaries
+    fa, fb = dir == 1 ? (f, o) : (o, f)
+    am, bm = dir == 1 ? (em, o) : (o, em)
+    ap, bp = dir == 1 ? (ep, o) : (o, ep)
+    im, jm = ale_trace_index(dir, 2, l, n)
+    ip, jp = ale_trace_index(dir, 1, l, n)
+    @inbounds begin
+        nrm = SVector(normal[1, l, fa, fb], normal[2, l, fa, fb])
+        for c in 1:4
+            vs = vstar[c, l, fa, fb]
+            dm = (vs - v[c, im, jm, am, bm]) / w[n]
+            dp = (vs - v[c, ip, jp, ap, bp]) / w[1]
+            Jth1[c, im, jm, am, bm] += dm * nrm[1]
+            Jth2[c, im, jm, am, bm] += dm * nrm[2]
+            Jth1[c, ip, jp, ap, bp] -= dp * nrm[1]
+            Jth2[c, ip, jp, ap, bp] -= dp * nrm[2]
         end
     end
     return nothing
 end
 
-function lift_noslip_gradient_ale!(cache, semi, dir)
-    (; mesh, equations, boundary_conditions) = semi
-    (; weights, v, u, xdot, Jns1, Jns2) = cache
-    w = weights
-    Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    per = mesh.periodicity[dir]
+function lift_noslip_gradient_ale!(semi, dir)
+    (; mesh, equations, boundary_conditions, cache) = semi
+    K, Ko, per, _ = ale_direction_sizes(mesh, dir)
     per && return nothing
-    K, Ko = dir == 1 ? (Kx, Ky) : (Ky, Kx)
-    normal, vwall = cache.normal[dir], cache.vwall[dir]
+    n = mesh.polydeg + 1
     for side in 1:2
         bc = boundary_conditions[ale_boundary_name(dir, side)]
         bc isa BoundaryConditionALENoSlipWall || continue
-        f = side == 1 ? 1 : K + 1
-        e = side == 1 ? 1 : K
-        for o in 1:Ko, l in 1:n
-            a, b = dir == 1 ? (e, o) : (o, e)
-            i, j = ale_trace_index(dir, side, l, n)
-            fa, fb = dir == 1 ? (f, o) : (o, f)
-            nrm = SVector(normal[1, l, fa, fb], normal[2, l, fa, fb])
-            un = ale_get(u, i, j, a, b)
-            vw = cons2entropy(noslip_state_ale(un, ale_get2(xdot, i, j, a, b), equations),
-                              equations)
-            vin = ale_get(v, i, j, a, b)
-            sgn = side == 1 ? -1 : 1
-            wn = side == 1 ? w[1] : w[n]
-            for c in 1:4
-                vwall[c, l, fa, fb] = vw[c]
-                Jns1[c, i, j, a, b] += sgn * (vw[c] - vin[c]) * nrm[1] / wn
-                Jns2[c, i, j, a, b] += sgn * (vw[c] - vin[c]) * nrm[2] / wn
-            end
+        ale_foreach_boundary_node!(semi.backend, ALEOpLiftNoSlipGradient(), n, Ko,
+                                   (ale_kernel_cache(cache), cache.normal[dir],
+                                    cache.vwall[dir], dir, side, K, equations))
+    end
+    return nothing
+end
+
+@inline function ale_boundary_node!(::ALEOpLiftNoSlipGradient, l, o, cache, normal, vwall,
+                                    dir, side, K, equations)
+    (; weights, v, u, xdot, Jns1, Jns2) = cache
+    w = weights
+    n = length(w)
+    f = side == 1 ? 1 : K + 1
+    e = side == 1 ? 1 : K
+    a, b = dir == 1 ? (e, o) : (o, e)
+    i, j = ale_trace_index(dir, side, l, n)
+    fa, fb = dir == 1 ? (f, o) : (o, f)
+    @inbounds begin
+        nrm = SVector(normal[1, l, fa, fb], normal[2, l, fa, fb])
+        un = ale_get(u, i, j, a, b)
+        vw = cons2entropy(noslip_state_ale(un, ale_get2(xdot, i, j, a, b), equations),
+                          equations)
+        vin = ale_get(v, i, j, a, b)
+        sgn = side == 1 ? -1 : 1
+        wn = side == 1 ? w[1] : w[n]
+        for c in 1:4
+            vwall[c, l, fa, fb] = vw[c]
+            Jns1[c, i, j, a, b] += sgn * (vw[c] - vin[c]) * nrm[1] / wn
+            Jns2[c, i, j, a, b] += sgn * (vw[c] - vin[c]) * nrm[2] / wn
         end
     end
     return nothing
 end
 
-function lift_viscous_flux_ale!(cache, semi, dir)
+function lift_viscous_flux_ale!(semi, dir)
+    (; mesh, cache) = semi
     bcm, bcp = ale_direction_bcs(semi, dir)
-    lift_viscous_flux_ale_kernel!(cache, semi, dir, bcm, bcp)
+    K, Ko, per, nf = ale_direction_sizes(mesh, dir)
+    n = mesh.polydeg + 1
+    st, ste = dir == 1 ? (cache.st1, cache.ste1) : (cache.st2, cache.ste2)
+    ale_foreach_face_node!(semi.backend, ALEOpLiftViscousFlux(), n, nf, Ko,
+                           (ale_kernel_cache(cache), st, ste, cache.sbnd[dir], dir, K,
+                            per, bcm, bcp))
     return nothing
 end
 
-function lift_viscous_flux_ale_kernel!(cache, semi, dir, bcm, bcp)
-    (; mesh, boundary_conditions) = semi
-    (; weights, xdot, st1, st2, ste1, ste2, visc) = cache
+@inline function ale_face_node!(::ALEOpLiftViscousFlux, l, f, o, cache, st, ste, sbnd, dir,
+                                K, per, bcm, bcp)
+    (; weights, xdot, visc) = cache
     w = weights
-    Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    per = mesh.periodicity[dir]
-    K, Ko = dir == 1 ? (Kx, Ky) : (Ky, Kx)
-    st, ste = dir == 1 ? (st1, ste1) : (st2, ste2)
-    sbnd = cache.sbnd[dir]
-    nf = ale_nfaces(K, per)
-    Threads.@threads :static for o in 1:Ko
-        @inbounds for f in 1:nf, l in 1:n
-            em = ale_minus_element(f, K, per)
-            ep = ale_plus_element(f, K, per)
-            fa, fb = dir == 1 ? (f, o) : (o, f)
-            if em > 0 && ep > 0
-                am, bm = dir == 1 ? (em, o) : (o, em)
-                ap, bp = dir == 1 ? (ep, o) : (o, ep)
-                im, jm = ale_trace_index(dir, 2, l, n)
-                ip, jp = ale_trace_index(dir, 1, l, n)
-                for c in 1:4
-                    sm = st[c, im, jm, am, bm]
-                    sp = st[c, ip, jp, ap, bp]
-                    ss = 0.5f0 * (sm + sp)
-                    visc[c, im, jm, am, bm] += (ss - sm) / w[n]
-                    visc[c, ip, jp, ap, bp] -= (ss - sp) / w[1]
-                end
+    n = length(w)
+    em = ale_minus_element(f, K, per)
+    ep = ale_plus_element(f, K, per)
+    fa, fb = dir == 1 ? (f, o) : (o, f)
+    @inbounds if em > 0 && ep > 0
+        am, bm = dir == 1 ? (em, o) : (o, em)
+        ap, bp = dir == 1 ? (ep, o) : (o, ep)
+        im, jm = ale_trace_index(dir, 2, l, n)
+        ip, jp = ale_trace_index(dir, 1, l, n)
+        for c in 1:4
+            sm = st[c, im, jm, am, bm]
+            sp = st[c, ip, jp, ap, bp]
+            ss = 0.5f0 * (sm + sp)
+            visc[c, im, jm, am, bm] += (ss - sm) / w[n]
+            visc[c, ip, jp, ap, bp] -= (ss - sp) / w[1]
+        end
+    else
+        side = ep > 0 ? 1 : 2                # which side of its element the face is
+        e = ep > 0 ? ep : em
+        a, b = dir == 1 ? (e, o) : (o, e)
+        i, j = ale_trace_index(dir, side, l, n)
+        if side == 1
+            ale_lift_boundary_viscous_flux!(visc, sbnd, st, ste, xdot, bcm, side, w[1],
+                                            l, fa, fb, i, j, a, b)
+        else
+            ale_lift_boundary_viscous_flux!(visc, sbnd, st, ste, xdot, bcp, side, w[n],
+                                            l, fa, fb, i, j, a, b)
+        end
+    end
+    return nothing
+end
+
+# Navier-Stokes flux from the interior, no ECAV flux
+@inline function ale_lift_boundary_viscous_flux!(visc, sbnd, st, ste, xdot, bc, side, wb,
+                                                 l, fa, fb, i, j, a, b)
+    @inbounds begin
+        sb = ale_get(st, i, j, a, b) - ale_get(ste, i, j, a, b)
+        if bc isa BoundaryConditionALENoSlipWall    # adiabatic: energy flux = wall work
+            xd = ale_get2(xdot, i, j, a, b)
+            sb = SVector(sb[1], sb[2], sb[3], xd[1] * sb[2] + xd[2] * sb[3])
+        end
+        for c in 1:4
+            sbnd[c, l, fa, fb] = sb[c]
+            if side == 1
+                visc[c, i, j, a, b] -= (sb[c] - st[c, i, j, a, b]) / wb
             else
-                side = ep > 0 ? 1 : 2                # which side of its element the face is
-                e = ep > 0 ? ep : em
-                a, b = dir == 1 ? (e, o) : (o, e)
-                i, j = ale_trace_index(dir, side, l, n)
-                bc = side == 1 ? bcm : bcp
-                # Navier-Stokes flux from the interior, no ECAV flux
-                sb = ale_get(st, i, j, a, b) - ale_get(ste, i, j, a, b)
-                if bc isa BoundaryConditionALENoSlipWall    # adiabatic: energy flux = wall work
-                    xd = ale_get2(xdot, i, j, a, b)
-                    sb = SVector(sb[1], sb[2], sb[3], xd[1] * sb[2] + xd[2] * sb[3])
-                end
-                for c in 1:4
-                    sbnd[c, l, fa, fb] = sb[c]
-                    if side == 1
-                        visc[c, i, j, a, b] -= (sb[c] - st[c, i, j, a, b]) / w[1]
-                    else
-                        visc[c, i, j, a, b] += (sb[c] - st[c, i, j, a, b]) / w[n]
-                    end
-                end
+                visc[c, i, j, a, b] += (sb[c] - st[c, i, j, a, b]) / wb
             end
         end
     end
@@ -973,17 +1190,20 @@ function lift_viscous_flux_ale_kernel!(cache, semi, dir, bcm, bcp)
 end
 
 # Semi-discrete entropy budget: dS/dt + B - T = -Σ(δ + εD) + Σ π_f - NS dissipation
-function record_budget_ale!(cache, semi, q, dq)
+# (evaluated on the CPU, from host copies of the device arrays)
+function record_budget_ale!(semi, q_dev, dq_dev)
     (; mesh, equations, boundary_conditions) = semi
-    (; weights, u, v, Jdot, delta, eps, dissipation, Jns1, Jns2, st1, st2, ste1, ste2) = cache
-    w = weights
+    cache = ale_to_host(ale_kernel_cache(semi.cache))
+    q = ale_to_host(q_dev)
+    dq = ale_to_host(dq_dev)
+    (; u, v, Jdot, delta, eps, dissipation, Jns1, Jns2, st1, st2, ste1, ste2) = cache
+    w = semi.cache.weights_host
     Kx, Ky = mesh.cells_per_dimension
     n = mesh.polydeg + 1
     nv = nvariables(equations)
-    diag = cache.diagnostics
+    diag = semi.cache.diagnostics
 
-    mu = semi.mu
-    kappa = mu * equations.gamma * equations.inv_gamma_minus_one / semi.prandtl
+    mu, kappa = ale_viscous_parameters(semi)
     viscous = semi.viscous
     # per-element partial sums (threaded), then reduced
     dS_k = zeros(Kx, Ky)
@@ -1103,70 +1323,72 @@ end
 
 Time step from the convective CFL condition (relative velocity) and the explicit diffusion limit
 `0.2 h_k² / (ε_k + ν_k)` per element (ν_k from the physical viscosity in viscous runs). Uses the
-ECAV coefficients of the last `record = true` evaluation.
+ECAV coefficients of the last right-hand-side evaluation.
 """
 function ale_max_dt(semi::SemidiscretizationALE, u_ode, t, cfl)
     (; mesh, equations, cache) = semi
-    (; nodes, Ja1, Ja2, xdot, eps) = cache
     q = wrap_array_ale(u_ode, semi)
     Kx, Ky = mesh.cells_per_dimension
-    n = mesh.polydeg + 1
-    nv = nvariables(equations)
-    dr = minimum(diff(nodes))
-    lam_k = zeros(Kx, Ky)
-    dtd_k = fill(Inf, Kx, Ky)
-    Threads.@threads :static for e in 1:(Kx * Ky)
-        a = (e - 1) % Kx + 1
-        b = (e - 1) ÷ Kx + 1
-        hk = Inf
-        rho_min = Inf
-        lam_max = 0.0
-        @inbounds for j in 1:n, i in 1:n
-            J = q[nv + 1, i, j, a, b]
-            un = SVector(q[1, i, j, a, b], q[2, i, j, a, b], q[3, i, j, a, b],
-                         q[4, i, j, a, b]) / J
-            rho, v1, v2, p = cons2prim(un, equations)
-            c = sqrt(equations.gamma * p / rho)
-            n1 = ale_get2(Ja1, i, j, a, b)
-            n2 = ale_get2(Ja2, i, j, a, b)
-            vr = SVector(v1, v2) - ale_get2(xdot, i, j, a, b)
-            lam = (abs(dot(vr, n1)) + c * norm(n1) + abs(dot(vr, n2)) + c * norm(n2)) / J
-            lam_max = max(lam_max, lam)
-            hk = min(hk, dr * J / max(norm(n1), norm(n2)))
-            rho_min = min(rho_min, rho)
-        end
-        lam_k[a, b] = lam_max
-        nu = semi.viscous ?
-             (semi.mu / rho_min) * max(4 / 3, equations.gamma / semi.prandtl) : 0.0
-        diff_k = eps[a, b] + nu
-        if diff_k > 0
-            dtd_k[a, b] = 0.2 * hk^2 / diff_k
-        end
+    RealT = real(semi)
+    dr = RealT(minimum(diff(cache.nodes_host)))
+    ale_foreach_element!(semi.backend, ALEOpMaxDt(), Kx, Ky,
+                         (ale_kernel_cache(cache), q, equations, dr, semi.viscous,
+                          RealT(semi.mu), RealT(semi.prandtl)))
+    lam_max = maximum(cache.lam_k)
+    dt_diff = minimum(cache.dtd_k)
+    return RealT(min(cfl * dr / lam_max, dt_diff))
+end
+
+@inline function ale_element!(::ALEOpMaxDt, a, b, cache, q, equations, dr, viscous, mu,
+                              prandtl)
+    (; Ja1, Ja2, xdot, eps, lam_k, dtd_k) = cache
+    n = size(xdot, 2)
+    nv = 4
+    RealT = eltype(lam_k)
+    hk = typemax(RealT)
+    rho_min = typemax(RealT)
+    lam_max = zero(RealT)
+    @inbounds for j in 1:n, i in 1:n
+        J = q[nv + 1, i, j, a, b]
+        un = SVector(q[1, i, j, a, b], q[2, i, j, a, b], q[3, i, j, a, b],
+                     q[4, i, j, a, b]) / J
+        rho, v1, v2, p = cons2prim(un, equations)
+        c = sqrt(equations.gamma * p / rho)
+        n1 = ale_get2(Ja1, i, j, a, b)
+        n2 = ale_get2(Ja2, i, j, a, b)
+        vr = SVector(v1, v2) - ale_get2(xdot, i, j, a, b)
+        lam = (abs(dot(vr, n1)) + c * norm(n1) + abs(dot(vr, n2)) + c * norm(n2)) / J
+        lam_max = max(lam_max, lam)
+        hk = min(hk, dr * J / max(norm(n1), norm(n2)))
+        rho_min = min(rho_min, rho)
     end
-    lam_max = maximum(lam_k)
-    dt_diff = minimum(dtd_k)
-    return min(cfl * dr / lam_max, dt_diff)
+    @inbounds lam_k[a, b] = lam_max
+    nu = viscous ?
+         (mu / rho_min) * max(RealT(4) / 3, equations.gamma / prandtl) : zero(RealT)
+    @inbounds diff_k = eps[a, b] + nu
+    @inbounds dtd_k[a, b] = diff_k > 0 ? RealT(0.2) * hk^2 / diff_k : typemax(RealT)
+    return nothing
 end
 
 """
     ale_node_coordinates(semi::SemidiscretizationALE, t)
 
-Node coordinates `x[1:2, i, j, a, b]` at time `t`.
+Node coordinates `x[1:2, i, j, a, b]` at time `t` (on the CPU).
 """
 function ale_node_coordinates(semi::SemidiscretizationALE, t)
-    update_geometry_ale!(semi.cache, semi.mesh, t)
-    return copy(semi.cache.x)
+    update_geometry_ale!(semi, t)
+    return Array(semi.cache.x)
 end
 
 """
     ale_conservative_variables(semi::SemidiscretizationALE, u_ode)
 
-Conservative variables `u = (Ju)/J` at the nodes, as an array `u[1:4, i, j, a, b]`.
+Conservative variables `u = (Ju)/J` at the nodes, as an array `u[1:4, i, j, a, b]` (on the CPU).
 """
 function ale_conservative_variables(semi::SemidiscretizationALE, u_ode)
-    q = wrap_array_ale(u_ode, semi)
+    q = ale_to_host(wrap_array_ale(u_ode, semi))
     nv = nvariables(semi.equations)
-    return q[1:nv, :, :, :, :] ./ q[nv + 1:nv + 1, :, :, :, :]
+    return q[1:nv, :, :, :, :] ./ q[(nv + 1):(nv + 1), :, :, :, :]
 end
 
 """
@@ -1177,16 +1399,17 @@ GCL-advanced Jacobian.
 """
 function ale_l2_error(semi::SemidiscretizationALE, u_ode, t, exact; variable = 1)
     (; mesh, equations, cache) = semi
-    update_geometry_ale!(cache, mesh, t)
-    q = wrap_array_ale(u_ode, semi)
+    update_geometry_ale!(semi, t)
+    q = ale_to_host(wrap_array_ale(u_ode, semi))
+    x = ale_to_host(cache.x)
     Kx, Ky = mesh.cells_per_dimension
     n = mesh.polydeg + 1
     nv = nvariables(equations)
-    w = cache.weights
+    w = cache.weights_host
     err = 0.0
     for b in 1:Ky, a in 1:Kx, j in 1:n, i in 1:n
         J = q[nv + 1, i, j, a, b]
-        ue = exact(ale_get2(cache.x, i, j, a, b), t, equations)
+        ue = exact(ale_get2(x, i, j, a, b), t, equations)
         err += w[i] * w[j] * J * (q[variable, i, j, a, b] / J - ue[variable])^2
     end
     return sqrt(err)
@@ -1217,21 +1440,25 @@ function ale_wall_loads(semi::SemidiscretizationALE, u_ode, t; boundary = :y_neg
     f = side == 1 ? 1 : K + 1
     e = side == 1 ? 1 : K
     sgn = side == 1 ? 1 : -1     # normal of a - face points into the fluid
-    w = cache.weights
+    w = cache.weights_host
+    normal = ale_to_host(cache.normal[dir])
+    sbnd = ale_to_host(cache.sbnd[dir])
+    u = ale_to_host(cache.u)
+    x = ale_to_host(cache.x)
     Fx = Fy = Mz = 0.0
     for o in 1:Ko, l in 1:n
         fa, fb = dir == 1 ? (f, o) : (o, f)
         a, b = dir == 1 ? (e, o) : (o, e)
         i, j = ale_trace_index(dir, side, l, n)
-        nrm = sgn * SVector(cache.normal[dir][1, l, fa, fb], cache.normal[dir][2, l, fa, fb])
-        p = cons2prim(ale_get(cache.u, i, j, a, b), equations)[4]
+        nrm = sgn * SVector(normal[1, l, fa, fb], normal[2, l, fa, fb])
+        p = cons2prim(ale_get(u, i, j, a, b), equations)[4]
         tx = -p * nrm[1]
         ty = -p * nrm[2]
         if semi.viscous
-            tx += sgn * cache.sbnd[dir][2, l, fa, fb]
-            ty += sgn * cache.sbnd[dir][3, l, fa, fb]
+            tx += sgn * sbnd[2, l, fa, fb]
+            ty += sgn * sbnd[3, l, fa, fb]
         end
-        xw = ale_get2(cache.x, i, j, a, b)
+        xw = ale_get2(x, i, j, a, b)
         Fx += w[l] * tx
         Fy += w[l] * ty
         Mz += w[l] * ((xw[1] - pivot[1]) * ty - (xw[2] - pivot[2]) * tx)
@@ -1260,7 +1487,8 @@ function (cb::StepsizeCallbackALE)(integrator)
     u = integrator.u
     t = integrator.t
     du = get_tmp_cache(integrator)[1]
-    rhs_ale!(du, u, semi, t; record = true)
+    # the ECAV coefficients do not depend on `record`, which only adds the entropy budget
+    rhs_ale!(du, u, semi, t; record = false)
     dt = ale_max_dt(semi, u, t, cb.cfl)
     set_proposed_dt!(integrator, dt)
     integrator.opts.dtmax = dt
@@ -1355,15 +1583,15 @@ function (cb::SaveSolutionCallbackALE)(integrator)
     rhs_ale!(du, u_ode, semi, t; record = true)      # current ECAV coefficients
     mkpath(cb.output_directory)
     filename = joinpath(cb.output_directory, @sprintf("%s_%06d.h5", cb.prefix, cb.count))
-    q = wrap_array_ale(u_ode, semi)
+    q = ale_to_host(wrap_array_ale(u_ode, semi))
     nv = nvariables(semi.equations)
     h5open(filename, "w") do file
         attributes(file)["time"] = t
         attributes(file)["polydeg"] = semi.mesh.polydeg
-        file["x"] = semi.cache.x
+        file["x"] = ale_to_host(semi.cache.x)
         file["u"] = ale_conservative_variables(semi, u_ode)
         file["J"] = q[nv + 1, :, :, :, :]
-        file["eps"] = semi.cache.eps
+        file["eps"] = ale_to_host(semi.cache.eps)
     end
     cb.count += 1
     while cb.next_time <= t + 1e-12 * max(1, abs(t))

@@ -28,6 +28,8 @@ Tp = 2.0                 # case 0: period
 wall = true              # false: far field instead of the wall (free-stream preservation test)
 save_dt = nothing        # e.g. 0.05: write HDF5 snapshots every save_dt (SaveSolutionCallbackALE)
 output_directory = "out"
+real_type = Float64      # e.g. Float32 (required on Apple GPUs)
+storage_type = Array     # e.g. CuArray or MtlArray (GPU), see `SemidiscretizationALE`
 
 gamma = 1.4
 mach = 0.2
@@ -38,8 +40,15 @@ mu = 1 / reynolds
 pivot = SVector(1 / 3, 0.0)
 
 equations = CompressibleEulerEquations2D(gamma)
-initial_condition_freestream(x, t, equations) = prim2cons(SVector(1.0, 1.0, 0.0, p_inf),
-                                                          equations)
+# the free stream is also the far-field state, evaluated in the (GPU) kernels: capture `p_inf` as a
+# constant of the real type (no double-precision values on Apple GPUs)
+initial_condition_freestream = let p_inf = real_type(p_inf)
+    function (x, t, equations)
+        RealT = eltype(x)
+        return prim2cons(SVector(one(RealT), one(RealT), zero(RealT), RealT(p_inf)),
+                         equations)
+    end
+end
 
 function cl1_motion(t)
     tt = clamp(t, 0.0, t_motion)
@@ -95,12 +104,13 @@ boundary_conditions = (y_neg = wall ? BoundaryConditionALENoSlipWall() :
                        y_pos = BoundaryConditionALEFarField(initial_condition_freestream))
 
 semi = SemidiscretizationALE(mesh, equations, initial_condition_freestream;
-                             boundary_conditions, ecav = true, mu = mu, prandtl = prandtl)
+                             boundary_conditions, ecav = true, mu = mu, prandtl = prandtl,
+                             real_type, storage_type)
 
 ###############################################################################
 # ODE solvers, callbacks etc.
 
-tspan = (-T0, t_motion)
+tspan = (real_type(-T0), real_type(t_motion))
 ode = semidiscretize(semi, tspan)
 
 # loads, W and I (trapezoidal rule over the accepted steps with t ≥ 0)
@@ -147,7 +157,7 @@ save_times = save_dt === nothing ? Float64[] : collect(first(tspan):save_dt:last
 # run the simulation
 
 sol = solve(ode, CarpenterKennedy2N54(williamson_condition = false);
-            dt = 1.0, # solve needs some value here but it will be overwritten by the stepsize_callback
+            dt = one(real_type), # needs some value here but it will be overwritten by the stepsize_callback
             ode_default_options()..., callback = callbacks, adaptive = false,
             tstops = save_times)
 

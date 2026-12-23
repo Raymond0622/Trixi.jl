@@ -21,8 +21,14 @@ pivot = SVector(0.25, 0.0)
 periods = 2.5
 
 equations = CompressibleEulerEquations2D(gamma)
-initial_condition_freestream(x, t, equations) = prim2cons(SVector(1.0, mach, 0.0, 1 / gamma),
-                                                          equations)
+# also the far-field state, evaluated in the (GPU) kernels: capture the globals as constants
+initial_condition_freestream = let mach = mach, gamma = gamma
+    function (x, t, equations)
+        RealT = eltype(x)
+        return prim2cons(SVector(one(RealT), RealT(mach), zero(RealT), RealT(1 / gamma)),
+                         equations)
+    end
+end
 
 pitching_kinematics(t) = (0.0, 0.0, deg2rad(alpha0 + amplitude * sin(omega * t)),
                           deg2rad(amplitude) * omega * cos(omega * t))

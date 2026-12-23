@@ -21,9 +21,12 @@ end
 cells_per_dimension = (8, 8)
 polydeg = 3
 amplitude = 0.08          # 0 gives the static mesh
+real_type = Float64       # e.g. Float32 (required on Apple GPUs)
+storage_type = Array      # e.g. CuArray or MtlArray (GPU), see `SemidiscretizationALE`
 
 reference_mapping(s, e) = SVector(-1 + 2 * s, -1 + 2 * e)
-deforming_motion = let A = amplitude   # captured as a local: keeps the node loop type-stable
+# captured as a local of the real type: keeps the node loop type-stable (and GPU compatible)
+deforming_motion = let A = real_type(amplitude)
     function (X, t)
         bump = A * sinpi(X[1]) * sinpi(X[2])
         x = SVector(X[1] + bump * sinpi(2 * t), X[2] + bump * sinpi(4 * t))
@@ -36,12 +39,12 @@ mesh = ALEMesh2D(reference_mapping, cells_per_dimension, polydeg;
                  motion = deforming_motion, periodicity = (true, true))
 
 semi = SemidiscretizationALE(mesh, equations, initial_condition_density_wave_ale;
-                             ecav = true)
+                             ecav = true, real_type, storage_type)
 
 ###############################################################################
 # ODE solvers, callbacks etc.
 
-tspan = (0.0, 0.4)
+tspan = (real_type(0), real_type(0.4))
 ode = semidiscretize(semi, tspan)
 
 analysis_callback = AnalysisCallbackALE(interval = 100,
@@ -53,7 +56,7 @@ callbacks = CallbackSet(stepsize_callback, analysis_callback)
 # run the simulation
 
 sol = solve(ode, CarpenterKennedy2N54(williamson_condition = false);
-            dt = 1.0, # solve needs some value here but it will be overwritten by the stepsize_callback
+            dt = one(real_type), # needs some value here but it will be overwritten by the stepsize_callback
             ode_default_options()..., callback = callbacks, adaptive = false)
 
 l2_rho = ale_l2_error(semi, sol.u[end], sol.t[end], initial_condition_density_wave_ale)
